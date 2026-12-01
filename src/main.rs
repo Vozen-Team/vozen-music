@@ -716,13 +716,8 @@ impl Bot {
 #[async_trait]
 impl EventHandler for Bot {
     async fn ready(&self, ctx: Context, ready: Ready) {
-        let present = ready
-            .guilds
-            .iter()
-            .map(|g| g.id)
-            .chain(ctx.cache.guilds())
-            .map(|g| g.get())
-            .collect();
+        // Ready's own list, not the cache, which can keep servers Music left.
+        let present = ready.guilds.iter().map(|g| g.id.get()).collect();
         self.record_offline_departures(
             &present,
             ready.shard.map(|s| (s.id.0, s.total)),
@@ -748,8 +743,15 @@ impl EventHandler for Bot {
         // End the session so nothing new is stored for a server Music left.
         // The sessions lock is released before stop_session takes it again.
         let playing = left && self.sessions.lock().await.contains_key(&incomplete.id);
-        if playing && let Err(error) = self.stop_session(&ctx, incomplete.id).await {
+        if !playing {
+            return;
+        }
+        if let Err(error) = self.stop_session(&ctx, incomplete.id).await {
             eprintln!("Could not end the session of a server Music left: {error}");
+        }
+        // stop_session can fail before it drops the session (voice already gone).
+        if let Some(session) = self.sessions.lock().await.remove(&incomplete.id) {
+            session.active.store(false, Ordering::SeqCst);
         }
     }
 

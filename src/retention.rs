@@ -29,7 +29,8 @@ fn missing_from_gateway(
 
 impl Bot {
     /// Discord removed a server from Music. Only a real leave starts the 30
-    /// days; `unavailable` means an outage, which keeps everything.
+    /// days, replacing any earlier mark; `unavailable` means an outage, which
+    /// keeps everything.
     pub(crate) async fn record_departure(
         &self,
         guild: GuildId,
@@ -44,7 +45,7 @@ impl Bot {
             .lock()
             .await
             .db
-            .mark_departed(guild.get(), now)
+            .mark_left_now(guild.get(), now)
         {
             eprintln!("Could not schedule the deletion of a server Music left: {error}");
         }
@@ -59,7 +60,10 @@ impl Bot {
     }
 
     /// After connecting, starts the 30 days for servers that removed Music
-    /// while it was offline. Discord sends no leave event for those.
+    /// while it was offline. Discord sends no leave event for those. `present`
+    /// is the Ready event's own list: the cache can keep servers Music has
+    /// left. A server this marks but Music is in keeps its data, because the
+    /// deletion job skips servers in the cache, and a later leave resets it.
     pub(crate) async fn record_offline_departures(
         &self,
         present: &BTreeSet<u64>,
@@ -82,7 +86,7 @@ impl Bot {
     }
 
     /// Deletes the data of servers Music left at least 30 days ago. Servers in
-    /// `present` keep their data whatever their mark says.
+    /// `present` keep their data and their mark until they leave the cache.
     async fn purge_departed(&self, present: &BTreeSet<u64>, now: i64) {
         let purged = self
             .settings
@@ -108,6 +112,7 @@ impl Bot {
             check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 check.tick().await;
+                // Available and unavailable servers: an outage is not a leave.
                 let present = cache.guilds().into_iter().map(|g| g.get()).collect();
                 bot.purge_departed(&present, chrono::Utc::now().timestamp())
                     .await;
@@ -167,13 +172,32 @@ mod tests {
             .await;
         assert_eq!(departure(&bot, 11).await, None);
         assert_eq!(departure(&bot, 12).await, Some(NOW));
+        // A wrong mark from the Ready sweep is reset by a real leave.
+        bot.record_offline_departures(&BTreeSet::new(), None, NOW - 90 * 86_400)
+            .await;
+        assert_eq!(departure(&bot, 11).await, Some(NOW - 90 * 86_400));
+        assert_eq!(departure(&bot, 12).await, Some(NOW));
         assert!(bot.record_departure(guild, false, NOW).await);
-        // 11 is back in the cache: its mark is dropped and its data kept.
+        assert_eq!(departure(&bot, 11).await, Some(NOW));
+        // 11 is still in the cache: its data and mark stay; 12 is deleted.
         bot.purge_departed(&BTreeSet::from([11]), NOW + RETENTION_SECONDS)
             .await;
-        let store = bot.settings.lock().await;
-        assert_eq!(store.db.stored_guilds().unwrap(), BTreeSet::from([11]));
-        assert_eq!(store.db.departure(11).unwrap(), None);
-        assert_eq!(store.db.departure(12).unwrap(), None);
+        {
+            let store = bot.settings.lock().await;
+            assert_eq!(store.db.stored_guilds().unwrap(), BTreeSet::from([11]));
+            assert_eq!(store.db.departure(11).unwrap(), Some(NOW));
+            assert_eq!(store.db.departure(12).unwrap(), None);
+        }
+        bot.purge_departed(&BTreeSet::new(), NOW + RETENTION_SECONDS)
+            .await;
+        assert!(
+            bot.settings
+                .lock()
+                .await
+                .db
+                .stored_guilds()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

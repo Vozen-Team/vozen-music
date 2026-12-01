@@ -121,14 +121,16 @@ impl SettingsStore {
         now: i64,
         still_member: impl Fn(u64) -> bool,
     ) -> Result<Vec<u64>, Error> {
-        let purged = self.db.purge_departed(now, still_member)?;
+        let purged = self.db.purge_departed(now, &still_member)?;
         for guild in &purged {
             self.guilds.remove(guild);
         }
         // Runs every time, so a failed rewrite is retried on the next pass.
         let stored = self.db.stored_guilds()?;
-        remove_legacy_servers(&self.legacy, |guild| !stored.contains(&guild))
-            .map_err(|e| format!("Could not update the imported skip settings file: {e}"))?;
+        remove_legacy_servers(&self.legacy, |guild| {
+            !stored.contains(&guild) && !still_member(guild)
+        })
+        .map_err(|e| format!("Could not update the imported skip settings file: {e}"))?;
         if !purged.is_empty() {
             self.db.checkpoint()?;
         }
@@ -158,8 +160,8 @@ impl SettingsStore {
 /// Removes servers from the legacy skip-settings JSON, which is keyed by
 /// server ID. Every server in it was imported into SQLite when the store
 /// opened, and only the retention purge deletes imported settings, so a server
-/// without SQLite data is one that was deleted. The file is replaced in one
-/// rename; a missing file is fine.
+/// that has no SQLite data and that Music is not in was deleted. The file is
+/// replaced in one rename; a missing file is fine.
 fn remove_legacy_servers(
     path: &std::path::Path,
     deleted: impl Fn(u64) -> bool,
@@ -382,6 +384,21 @@ mod tests {
         assert!(legacy.get("11").is_none());
         assert_eq!(legacy["12"]["moderator_roles"][0], 33);
         assert!(!root.join("skip-settings.json.purge").exists());
+        // Entries added after the import have no SQLite rows: only those of
+        // servers Music is not in are removed.
+        let mut later = legacy.as_object().unwrap().clone();
+        later.insert("13".into(), legacy["12"].clone());
+        later.insert("14".into(), legacy["12"].clone());
+        fs::write(&path, serde_json::to_vec(&later).unwrap()).unwrap();
+        assert!(
+            store
+                .purge_departed(day_30, |guild| guild == 13)
+                .unwrap()
+                .is_empty()
+        );
+        let legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(legacy.get("13").is_some() && legacy.get("12").is_some());
+        assert!(legacy.get("14").is_none());
         drop(store);
         let store = SettingsStore::load(path.clone()).unwrap();
         assert_eq!(store.get(11), SkipSettings::default());

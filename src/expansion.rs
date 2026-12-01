@@ -227,14 +227,26 @@ pub struct Store {
     db: Connection,
 }
 impl Store {
-    /// Starts the retention clock for a server Music left. A repeated leave
-    /// keeps the first time.
+    /// Starts the retention clock for a server found missing after a
+    /// reconnect. An existing mark keeps its earlier time.
     pub fn mark_departed(&self, guild: u64, now: i64) -> Result<(), Error> {
+        self.write_departure(guild, now, "DO NOTHING")
+    }
+
+    /// Starts the retention clock when Discord reports the leave itself. That
+    /// event is authoritative, so it replaces any earlier mark.
+    pub fn mark_left_now(&self, guild: u64, now: i64) -> Result<(), Error> {
+        self.write_departure(guild, now, "DO UPDATE SET left_at=excluded.left_at")
+    }
+
+    fn write_departure(&self, guild: u64, now: i64, conflict: &str) -> Result<(), Error> {
         if guild == 0 {
             return Err("Invalid server.".into());
         }
         self.db.execute(
-            "INSERT INTO departures(guild,left_at) VALUES(?1,?2) ON CONFLICT(guild) DO NOTHING",
+            &format!(
+                "INSERT INTO departures(guild,left_at) VALUES(?1,?2) ON CONFLICT(guild) {conflict}"
+            ),
             params![guild.to_string(), now],
         )?;
         Ok(())
@@ -277,8 +289,8 @@ impl Store {
     /// Deletes everything stored for servers Music left at least
     /// `RETENTION_SECONDS` before `now`: server settings, members' ratings and
     /// listening time, track totals, playback state and the station counter.
-    /// A due server that `still_member` reports keeps its data and loses its
-    /// mark instead. Returns the deleted servers.
+    /// A due server that `still_member` reports keeps its data and its mark
+    /// for a later pass. Returns the deleted servers.
     pub fn purge_departed(
         &mut self,
         now: i64,
@@ -296,13 +308,15 @@ impl Store {
         let mut purged = Vec::new();
         for guild in due {
             let id: u64 = guild.parse()?;
-            if !still_member(id) {
-                for table in GUILD_TABLES {
-                    tx.execute(&format!("DELETE FROM {table} WHERE guild=?1"), [&guild])?;
-                }
-                purged.push(id);
+            // Skipped, mark kept: a stale cache entry must not cancel a real
+            // leave, and a later leave event resets a wrong mark.
+            if still_member(id) {
+                continue;
             }
-            tx.execute("DELETE FROM departures WHERE guild=?1", [&guild])?;
+            for table in GUILD_TABLES.iter().chain(&["departures"]) {
+                tx.execute(&format!("DELETE FROM {table} WHERE guild=?1"), [&guild])?;
+            }
+            purged.push(id);
         }
         tx.commit()?;
         Ok(purged)
@@ -1162,6 +1176,10 @@ mod persistence_tests {
         s.mark_departed(11, LEFT).unwrap();
         s.mark_departed(11, LEFT + 5).unwrap();
         assert_eq!(s.departure(11).unwrap(), Some(LEFT));
+        // A leave event from Discord replaces an earlier mark.
+        s.mark_left_now(11, LEFT + 7).unwrap();
+        assert_eq!(s.departure(11).unwrap(), Some(LEFT + 7));
+        assert!(s.mark_left_now(0, LEFT).is_err());
         assert!(s.cancel_departure(11).unwrap());
         assert!(!s.cancel_departure(11).unwrap());
         assert!(
@@ -1196,8 +1214,15 @@ mod persistence_tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(s.departure(11).unwrap(), None);
-        assert_eq!(rows_for(&s, 11), 6);
+        assert_eq!(s.departure(11).unwrap(), Some(LEFT));
+        assert_eq!(rows_for(&s, 11), 7);
+        // Once the cache no longer lists it, the kept mark is acted on.
+        assert_eq!(
+            s.purge_departed(LEFT + RETENTION_SECONDS + 3_600, |_| false)
+                .unwrap(),
+            vec![11]
+        );
+        assert_eq!(rows_for(&s, 11), 0);
     }
 
     #[test]
