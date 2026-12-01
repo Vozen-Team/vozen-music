@@ -208,10 +208,114 @@ pub struct PlaybackIntent {
     pub sleep_until: Option<i64>,
 }
 
+/// How long a server's data is kept after Music leaves it, as the privacy
+/// policy states.
+pub const RETENTION_SECONDS: i64 = 30 * 86_400;
+
+/// Every table that holds data about one server or its members, keyed by its
+/// `guild` column. Deleting a server deletes its rows in all of them.
+const GUILD_TABLES: [&str; 6] = [
+    "settings",
+    "ratings",
+    "privacy",
+    "track_listening",
+    "playback",
+    "station_usage",
+];
+
 pub struct Store {
     db: Connection,
 }
 impl Store {
+    /// Starts the retention clock for a server Music left. A repeated leave
+    /// keeps the first time.
+    pub fn mark_departed(&self, guild: u64, now: i64) -> Result<(), Error> {
+        if guild == 0 {
+            return Err("Invalid server.".into());
+        }
+        self.db.execute(
+            "INSERT INTO departures(guild,left_at) VALUES(?1,?2) ON CONFLICT(guild) DO NOTHING",
+            params![guild.to_string(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Music is in this server again, so its data stays.
+    pub fn cancel_departure(&self, guild: u64) -> Result<bool, Error> {
+        Ok(self
+            .db
+            .execute("DELETE FROM departures WHERE guild=?1", [guild.to_string()])?
+            != 0)
+    }
+
+    /// When Music left this server, while its data waits for deletion.
+    pub fn departure(&self, guild: u64) -> Result<Option<i64>, Error> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT left_at FROM departures WHERE guild=?1",
+                [guild.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every server with data in any table.
+    pub fn stored_guilds(&self) -> Result<BTreeSet<u64>, Error> {
+        let query = GUILD_TABLES
+            .iter()
+            .map(|table| format!("SELECT guild FROM {table}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ");
+        let mut statement = self.db.prepare(&query)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.iter().map(|guild| Ok(guild.parse()?)).collect()
+    }
+
+    /// Deletes everything stored for servers Music left at least
+    /// `RETENTION_SECONDS` before `now`: server settings, members' ratings and
+    /// listening time, track totals, playback state and the station counter.
+    /// A due server that `still_member` reports keeps its data and loses its
+    /// mark instead. Returns the deleted servers.
+    pub fn purge_departed(
+        &mut self,
+        now: i64,
+        still_member: impl Fn(u64) -> bool,
+    ) -> Result<Vec<u64>, Error> {
+        let tx = self.db.transaction()?;
+        let due = {
+            let mut statement = tx.prepare("SELECT guild FROM departures WHERE left_at<=?1")?;
+            statement
+                .query_map([now.saturating_sub(RETENTION_SECONDS)], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut purged = Vec::new();
+        for guild in due {
+            let id: u64 = guild.parse()?;
+            if !still_member(id) {
+                for table in GUILD_TABLES {
+                    tx.execute(&format!("DELETE FROM {table} WHERE guild=?1"), [&guild])?;
+                }
+                purged.push(id);
+            }
+            tx.execute("DELETE FROM departures WHERE guild=?1", [&guild])?;
+        }
+        tx.commit()?;
+        Ok(purged)
+    }
+
+    /// Copies committed changes into the database file and empties the
+    /// write-ahead log, so deleted rows do not linger there.
+    pub fn checkpoint(&self) -> Result<(), Error> {
+        self.db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     pub fn export_legacy(&self) -> Result<serde_json::Value, Error> {
         let mut value = serde_json::to_value(self.export_skip()?)?;
         for policy in value
@@ -241,8 +345,10 @@ impl Store {
         }
         let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(3))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+        // secure_delete overwrites deleted rows instead of leaving them in free pages.
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
           CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS departures(guild TEXT PRIMARY KEY,left_at INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS settings(guild TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS ratings(guild TEXT,user TEXT,track TEXT,value INTEGER NOT NULL CHECK(value IN (-1,1)),PRIMARY KEY(guild,user,track));
           CREATE TABLE IF NOT EXISTS privacy(guild TEXT,user TEXT,enabled INTEGER NOT NULL,visible INTEGER NOT NULL,seconds INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(guild,user));
@@ -947,6 +1053,203 @@ mod persistence_tests {
         assert_eq!(s.privacy(1, 2).unwrap().1, 20);
         s.set_privacy(1, 2, Privacy::default(), true).unwrap();
         assert_eq!(s.privacy(1, 2).unwrap().1, 0);
+    }
+
+    /// Writes a row for `guild` in every per-server table.
+    fn fill(store: &mut Store, guild: u64) {
+        let mut settings = store.settings(guild).unwrap();
+        settings.volume = 50;
+        store.save(guild, settings).unwrap();
+        store.rate(guild, 2, "a", 1).unwrap();
+        let shown = Privacy {
+            enabled: true,
+            visible: true,
+        };
+        store.set_privacy(guild, 2, shown, false).unwrap();
+        store
+            .record_listening(guild, "a", &BTreeSet::from([2]), 30)
+            .unwrap();
+        let intent = PlaybackIntent {
+            guild,
+            channel: 1,
+            text_channel: 2,
+            station: "lofi".into(),
+            track: "a".into(),
+            active: true,
+            sleep_until: None,
+        };
+        store.start_playback(&intent, Some((4, 1))).unwrap();
+    }
+
+    /// Tables with a `guild` column, read from the schema itself.
+    fn tables_with_guild(store: &Store) -> BTreeSet<String> {
+        let mut statement = store
+            .db
+            .prepare(
+                "SELECT m.name FROM sqlite_master AS m, pragma_table_info(m.name) AS c
+                 WHERE m.type='table' AND c.name='guild'",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Rows about `guild` in every table that has a `guild` column.
+    fn rows_for(store: &Store, guild: u64) -> i64 {
+        tables_with_guild(store)
+            .iter()
+            .map(|table| {
+                store
+                    .db
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE guild=?1"),
+                        [guild.to_string()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+            })
+            .sum()
+    }
+
+    const LEFT: i64 = 1_790_000_000;
+
+    #[test]
+    fn deletion_covers_every_table_with_a_server_column() {
+        let store =
+            Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
+        let mut expected: BTreeSet<String> = GUILD_TABLES.iter().map(|t| t.to_string()).collect();
+        expected.insert("departures".into());
+        assert_eq!(tables_with_guild(&store), expected);
+    }
+
+    #[test]
+    fn a_departed_server_is_deleted_after_thirty_days_and_others_are_kept() {
+        let mut s =
+            Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
+        fill(&mut s, 11);
+        fill(&mut s, 12);
+        let kept = rows_for(&s, 12);
+        assert_eq!(kept, 6);
+        s.mark_departed(11, LEFT).unwrap();
+        assert_eq!(rows_for(&s, 11), 7);
+        assert!(
+            s.purge_departed(LEFT + RETENTION_SECONDS - 1, |_| false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(rows_for(&s, 11), 7);
+        assert_eq!(
+            s.purge_departed(LEFT + RETENTION_SECONDS, |_| false)
+                .unwrap(),
+            vec![11]
+        );
+        assert_eq!(rows_for(&s, 11), 0);
+        assert_eq!(rows_for(&s, 12), kept);
+        assert_eq!(s.stored_guilds().unwrap(), BTreeSet::from([12]));
+        assert_eq!(s.settings(11).unwrap(), ServerSettings::default());
+        assert_eq!(s.settings(12).unwrap().volume, 50);
+        assert!(s.mark_departed(0, LEFT).is_err());
+    }
+
+    #[test]
+    fn rejoining_cancels_deletion_and_a_new_leave_restarts_the_clock() {
+        let mut s =
+            Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
+        fill(&mut s, 11);
+        s.mark_departed(11, LEFT).unwrap();
+        s.mark_departed(11, LEFT + 5).unwrap();
+        assert_eq!(s.departure(11).unwrap(), Some(LEFT));
+        assert!(s.cancel_departure(11).unwrap());
+        assert!(!s.cancel_departure(11).unwrap());
+        assert!(
+            s.purge_departed(LEFT + RETENTION_SECONDS, |_| false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(rows_for(&s, 11), 6);
+        let again = LEFT + 86_400;
+        s.mark_departed(11, again).unwrap();
+        assert!(
+            s.purge_departed(LEFT + RETENTION_SECONDS, |_| false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            s.purge_departed(again + RETENTION_SECONDS, |_| false)
+                .unwrap(),
+            vec![11]
+        );
+        assert_eq!(rows_for(&s, 11), 0);
+    }
+
+    #[test]
+    fn a_server_music_is_still_in_is_never_deleted() {
+        let mut s =
+            Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
+        fill(&mut s, 11);
+        s.mark_departed(11, LEFT).unwrap();
+        assert!(
+            s.purge_departed(LEFT + RETENTION_SECONDS, |guild| guild == 11)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(s.departure(11).unwrap(), None);
+        assert_eq!(rows_for(&s, 11), 6);
+    }
+
+    #[test]
+    fn stored_servers_include_those_without_settings() {
+        let mut s =
+            Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
+        fill(&mut s, 11);
+        s.intent(&PlaybackIntent {
+            guild: 13,
+            channel: 1,
+            text_channel: 2,
+            station: "lofi".into(),
+            track: "a".into(),
+            active: false,
+            sleep_until: None,
+        })
+        .unwrap();
+        s.rate(14, 2, "a", -1).unwrap();
+        assert_eq!(s.servers().unwrap(), vec![11]);
+        assert_eq!(s.stored_guilds().unwrap(), BTreeSet::from([11, 13, 14]));
+    }
+
+    #[test]
+    fn a_departure_survives_restart_and_deletion_reaches_the_file() {
+        let root = std::env::temp_dir().join(format!("music-retention-{}", rand::random::<u64>()));
+        let path = root.join("skip-settings.sqlite3");
+        let legacy = root.join("skip-settings.json");
+        {
+            let mut store = Store::open(&path, &legacy).unwrap();
+            fill(&mut store, 11);
+            store.mark_departed(11, LEFT).unwrap();
+        }
+        let mut store = Store::open(&path, &legacy).unwrap();
+        assert_eq!(store.departure(11).unwrap(), Some(LEFT));
+        assert_eq!(
+            store
+                .purge_departed(LEFT + RETENTION_SECONDS, |_| false)
+                .unwrap(),
+            vec![11]
+        );
+        store.checkpoint().unwrap();
+        assert_eq!(
+            std::fs::metadata(path.with_extension("sqlite3-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0),
+            0
+        );
+        drop(store);
+        let store = Store::open(&path, &legacy).unwrap();
+        assert_eq!(rows_for(&store, 11), 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

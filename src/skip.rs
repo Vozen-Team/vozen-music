@@ -96,6 +96,8 @@ impl SkipSettings {
 pub struct SettingsStore {
     pub db: crate::expansion::Store,
     guilds: BTreeMap<u64, SkipSettings>,
+    /// The JSON file imported into SQLite once. It is kept after the import.
+    legacy: PathBuf,
 }
 impl SettingsStore {
     pub fn load(path: PathBuf) -> Result<Self, Error> {
@@ -104,7 +106,33 @@ impl SettingsStore {
         for guild in db.servers()? {
             guilds.insert(guild, db.settings(guild)?.skip);
         }
-        Ok(Self { db, guilds })
+        Ok(Self {
+            db,
+            guilds,
+            legacy: path,
+        })
+    }
+
+    /// Deletes every stored trace of servers Music left at least 30 days ago:
+    /// their database rows, their cached skip settings and their entries in
+    /// the imported JSON file. Servers `still_member` reports are kept.
+    pub fn purge_departed(
+        &mut self,
+        now: i64,
+        still_member: impl Fn(u64) -> bool,
+    ) -> Result<Vec<u64>, Error> {
+        let purged = self.db.purge_departed(now, still_member)?;
+        for guild in &purged {
+            self.guilds.remove(guild);
+        }
+        // Runs every time, so a failed rewrite is retried on the next pass.
+        let stored = self.db.stored_guilds()?;
+        remove_legacy_servers(&self.legacy, |guild| !stored.contains(&guild))
+            .map_err(|e| format!("Could not update the imported skip settings file: {e}"))?;
+        if !purged.is_empty() {
+            self.db.checkpoint()?;
+        }
+        Ok(purged)
     }
     pub fn get(&self, guild: u64) -> SkipSettings {
         self.guilds.get(&guild).cloned().unwrap_or_default()
@@ -125,6 +153,34 @@ impl SettingsStore {
         self.guilds.insert(guild, saved.skip.clone());
         Ok(saved)
     }
+}
+
+/// Removes servers from the legacy skip-settings JSON, which is keyed by
+/// server ID. Every server in it was imported into SQLite when the store
+/// opened, and only the retention purge deletes imported settings, so a server
+/// without SQLite data is one that was deleted. The file is replaced in one
+/// rename; a missing file is fine.
+fn remove_legacy_servers(
+    path: &std::path::Path,
+    deleted: impl Fn(u64) -> bool,
+) -> Result<(), Error> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut servers: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    let before = servers.len();
+    servers.retain(|key, _| key.parse::<u64>().map_or(true, |guild| !deleted(guild)));
+    if servers.len() == before {
+        return Ok(());
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".purge");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, serde_json::to_vec_pretty(&servers)?)?;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -287,6 +343,51 @@ mod tests {
         );
         votes.reset(1);
         assert!(votes.begin_request(1, now, &present).is_ok());
+    }
+
+    #[test]
+    fn a_purge_clears_the_cache_and_the_imported_file_but_keeps_other_servers() {
+        let root = std::env::temp_dir().join(format!(
+            "vozen-skip-purge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("skip-settings.json");
+        fs::write(
+            &path,
+            br#"{"11":{"access":"moderators","mode":"majority","majority_scope":"eligible","moderator_roles":[22]},
+                 "12":{"access":"moderators","mode":"majority","majority_scope":"eligible","moderator_roles":[33]}}"#,
+        )
+        .unwrap();
+        let mut store = SettingsStore::load(path.clone()).unwrap();
+        assert_eq!(store.get(11).moderator_roles, BTreeSet::from([22]));
+        let left = 1_790_000_000;
+        store.db.mark_departed(11, left).unwrap();
+        let day_30 = left + crate::expansion::RETENTION_SECONDS;
+        assert!(
+            store
+                .purge_departed(day_30 - 1, |_| false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.get(11).moderator_roles, BTreeSet::from([22]));
+        assert_eq!(store.purge_departed(day_30, |_| false).unwrap(), vec![11]);
+        assert_eq!(store.get(11), SkipSettings::default());
+        assert_eq!(store.get(12).moderator_roles, BTreeSet::from([33]));
+        let legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(legacy.get("11").is_none());
+        assert_eq!(legacy["12"]["moderator_roles"][0], 33);
+        assert!(!root.join("skip-settings.json.purge").exists());
+        drop(store);
+        let store = SettingsStore::load(path.clone()).unwrap();
+        assert_eq!(store.get(11), SkipSettings::default());
+        assert_eq!(store.get(12).moderator_roles, BTreeSet::from([33]));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

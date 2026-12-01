@@ -956,6 +956,8 @@ impl Bot {
         if self.background.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Started after Ready, when the cache lists every server Music is in.
+        self.start_retention(ctx.cache.clone());
         let bot = self.clone();
         tokio::spawn(async move {
             let intents = bot.settings.lock().await.db.intents().unwrap_or_default();

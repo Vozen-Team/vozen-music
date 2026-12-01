@@ -18,6 +18,12 @@ Rollback: stop `vozen-music.service` before restarting the previously validated 
 
 This installation does not add Music to existing cloud backup jobs. Those jobs' existing scope is unchanged. Preserve a consistent private copy of the settings and credentials when extending the backup plan.
 
+## Data retention
+
+When Music leaves a server (removed, kicked or the server deleted), it records the time in the `departures` table. A Discord outage is not a leave. Servers that removed Music while it was offline are recorded when it next connects, by comparing stored servers with the gateway's server list. If Music rejoins, the record is dropped and nothing is deleted.
+
+An hourly job, first run right after connecting, deletes every server recorded 30 days earlier or more. It deletes the server's rows in `settings`, `ratings`, `privacy`, `track_listening`, `playback` and `station_usage`, removes the server from the imported `skip-settings.json`, and empties the SQLite write-ahead log. `secure_delete` is on, so deleted rows are overwritten. A server Music is in at that moment is never deleted. Deletion runs only while Music is running; after downtime it happens on the next start. Backups, if added later, need their own retention.
+
 ## Plan access candidate
 
 Music reads the existing central resolver using signed, guild-scoped requests. Set both `MUSIC_ENTITLEMENT_URL` and `MUSIC_ENTITLEMENT_SECRET` to enable the gates. With neither configured, the current access rules apply. The bot does not process payments, provision seats, or read the billing database.

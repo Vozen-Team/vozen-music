@@ -3,6 +3,7 @@ mod controls;
 mod dashboard;
 mod player;
 mod player_artwork;
+mod retention;
 mod runtime;
 
 use serenity::{all::*, async_trait};
@@ -714,9 +715,42 @@ impl Bot {
 
 #[async_trait]
 impl EventHandler for Bot {
-    async fn ready(&self, ctx: Context, _: Ready) {
+    async fn ready(&self, ctx: Context, ready: Ready) {
+        let present = ready
+            .guilds
+            .iter()
+            .map(|g| g.id)
+            .chain(ctx.cache.guilds())
+            .map(|g| g.get())
+            .collect();
+        self.record_offline_departures(
+            &present,
+            ready.shard.map(|s| (s.id.0, s.total)),
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
         self.start_background(ctx).await;
         println!("Vozen Music connected to Discord.");
+    }
+
+    async fn guild_create(&self, _: Context, guild: Guild, _: Option<bool>) {
+        self.record_presence(guild.id).await;
+    }
+
+    async fn guild_delete(&self, ctx: Context, incomplete: UnavailableGuild, _: Option<Guild>) {
+        let left = self
+            .record_departure(
+                incomplete.id,
+                incomplete.unavailable,
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+        // End the session so nothing new is stored for a server Music left.
+        // The sessions lock is released before stop_session takes it again.
+        let playing = left && self.sessions.lock().await.contains_key(&incomplete.id);
+        if playing && let Err(error) = self.stop_session(&ctx, incomplete.id).await {
+            eprintln!("Could not end the session of a server Music left: {error}");
+        }
     }
 
     async fn voice_state_update(&self, ctx: Context, old: Option<VoiceState>, new: VoiceState) {
