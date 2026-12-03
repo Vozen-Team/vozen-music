@@ -1,7 +1,9 @@
 [Unit]
 Description=Private Vozen Music connection to the entitlement resolver
-Requires=vozen-entitlementd.service
-After=vozen-entitlementd.service
+# No dependency on vozen-entitlementd here: sockets start before basic.target,
+# the resolver after it, so ordering the socket after the resolver is a boot
+# cycle. The proxy service waits for the resolver on the first connection, and
+# a resolver restart leaves this socket and the container's mount in place.
 
 [Socket]
 ListenStream=/run/vozen-music-entitlement/resolve.sock

@@ -1,6 +1,11 @@
 [Unit]
 Description=Forward the private Vozen Music socket to the central resolver
-Requires=vozen-entitlementd.service
+# Wants, not Requires: if the resolver cannot start, the proxy still starts and
+# refuses each connection, so Music reports the plan as unknown and recovers
+# when the resolver is back. With Requires, repeated failed starts would hit
+# the start limit and leave the socket failed until someone restarts it. A
+# resolver restart also leaves the proxy running.
+Wants=vozen-entitlementd.service
 After=vozen-entitlementd.service
 
 [Service]
