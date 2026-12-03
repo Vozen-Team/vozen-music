@@ -16,9 +16,21 @@ import urllib.request
 ROOT = Path('/srv/vozen-secure/music')
 INCOMING = Path(os.environ.get('MUSIC_RELEASE_INCOMING', '/home/ubuntu/vozen-music-expansion-20261031'))
 CONTAINER = 'vozen-music-music-1'
+# Installed only while Plus/Premium plans are on; it adds the resolver socket mount.
+PLANS_DROPIN = Path('/etc/systemd/system/vozen-music.service.d/50-plans.conf')
+ENTITLEMENT_DIR = '/run/vozen-music-entitlement'
 
 def cover_mount():
     return ['-v', str(ROOT / 'covers') + ':/app/covers:ro'] if (ROOT / 'covers').exists() else []
+
+def expected_binds():
+    """The bind mounts the running container must have, and no others."""
+    binds = {'/app/data': (str(ROOT / 'data'), True)}
+    if cover_mount():
+        binds['/app/covers'] = (str(ROOT / 'covers'), False)
+    if PLANS_DROPIN.exists():
+        binds[ENTITLEMENT_DIR] = (ENTITLEMENT_DIR, False)
+    return binds
 
 def stage_covers(manifest):
     expected = manifest.get('cover_files')
@@ -216,10 +228,7 @@ def main():
         assert run('docker', 'inspect', CONTAINER, '--format', '{{.Config.Image}}') == tag
         mounts = json.loads(run('docker', 'inspect', CONTAINER, '--format', '{{json .Mounts}}'))
         binds = {m['Destination']: (m['Source'], m['RW']) for m in mounts if m['Type'] == 'bind'}
-        expected_binds = {'/app/data': (str(ROOT / 'data'), True)}
-        if cover_mount():
-            expected_binds['/app/covers'] = (str(ROOT / 'covers'), False)
-        assert binds == expected_binds
+        assert binds == expected_binds()
         if manifest.get('cover_files'):
             assert all(digest(ROOT / 'covers' / name) == sha for name, sha in manifest['cover_files'].items())
         assert not legacy_path.exists() or legacy_path.read_bytes() == original
