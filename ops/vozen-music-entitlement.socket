@@ -7,8 +7,10 @@ Description=Private Vozen Music connection to the entitlement resolver
 
 [Socket]
 ListenStream=/run/vozen-music-entitlement/resolve.sock
-SocketUser=10001
 SocketMode=0600
+# The container user (uid 10001) has no account on the host, and SocketUser=
+# needs one: it fails with "Unknown user". A numeric chown needs none.
+ExecStartPost=/usr/bin/chown 10001:10001 /run/vozen-music-entitlement/resolve.sock
 DirectoryMode=0755
 RemoveOnStop=yes
 
