@@ -372,6 +372,38 @@ impl Bot {
         if self.guild.is_some_and(|allowed| guild_id != allowed) {
             return Err("This version is limited to the development server.".into());
         }
+        if command.data.name == "premium"
+            && command
+                .data
+                .options
+                .first()
+                .is_some_and(|option| option.name == "activate")
+        {
+            let portuguese = command.locale.starts_with("pt");
+            if !command
+                .member
+                .as_deref()
+                .and_then(|member| member.permissions)
+                .is_some_and(|permissions| {
+                    permissions.intersects(Permissions::MANAGE_GUILD | Permissions::ADMINISTRATOR)
+                })
+            {
+                return Err(if portuguese {
+                    "Precisas da permissão Gerir Servidor para ativar o Premium."
+                } else {
+                    "You need Manage Server permission to activate Premium."
+                }
+                .into());
+            }
+            let label = if portuguese {
+                "Ativar Premium neste servidor"
+            } else {
+                "Activate Premium on this server"
+            };
+            return Ok(format!(
+                "[{label}](https://vozen.org/account/?premium-server={guild_id})"
+            ));
+        }
         if let Some(reply) = self.extra_command(ctx, command).await? {
             return Ok(reply);
         }
