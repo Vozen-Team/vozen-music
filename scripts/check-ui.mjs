@@ -97,6 +97,10 @@ try {
     await page.reload();
     await page.getByRole("heading", { name: "Community", exact: true }).waitFor();
     assert.deepEqual(await visibleSection.allTextContents(), ["Community"]);
+    const ranking = page.locator(".community-leaderboard li > div");
+    await ranking.first().waitFor();
+    assert.deepEqual(await ranking.evaluateAll(rows => rows.map(row => row.innerText.split(/\s*\n\s*/).join(" | "))),
+      ["Night owl <b> | 90 min", "Member | Discord ID 200000000000000003 | 10 min"]);
     if (width === 390) {
       const control = name => page.getByRole("button", { name, exact: true });
       await control("Turn on tracking").click();
@@ -113,6 +117,16 @@ try {
       await control("Erase my recorded time").click();
       await control("Turn on tracking").waitFor();
       assert.equal(await control("Show my entry").count(), 0);
+      await control("Turn on tracking").click();
+      await control("Turn off tracking").waitFor();
+      await page.getByText("Delete your data", { exact: true }).click();
+      page.once("dialog", dialog => dialog.dismiss());
+      await control("Delete my data in every server").click();
+      assert.equal(await control("Turn off tracking").isVisible(), true);
+      page.once("dialog", dialog => dialog.accept());
+      await control("Delete my data in every server").click();
+      await page.locator("#notice", { hasText: "Your Music data was deleted in every server." }).waitFor();
+      await control("Turn on tracking").waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     }
     await page.getByRole("link", { name: "Playback", exact: true }).click();
@@ -153,10 +167,15 @@ try {
     await rule.selectOption(
       (await rule.inputValue()) === "true" ? "false" : "true",
     );
-    await page.locator("#music-save").click();
+    // Rebuilding the page keeps the open section and a place for the keyboard.
+    const focusedInEditor = () => page.evaluate(() =>
+      document.getElementById("editor").contains(document.activeElement) ? document.activeElement.id : null);
+    await page.locator("#music-save").press("Enter");
     await page
       .getByText("Settings saved for this server.", { exact: true })
       .waitFor();
+    assert.equal(await rule.isVisible(), true, "Save keeps Channel restrictions open");
+    assert.equal(await focusedInEditor(), "settings-access");
     assert.equal(
       await page.evaluate(
         () =>
@@ -165,6 +184,21 @@ try {
       ),
       "undefined",
     );
+    await rule.selectOption(
+      (await rule.inputValue()) === "true" ? "false" : "true",
+    );
+    await page.locator("#music-discard").press("Enter");
+    assert.equal(await page.locator("#music-savebar").isVisible(), false);
+    assert.equal(await rule.isVisible(), true, "Discard keeps Channel restrictions open");
+    assert.equal(await focusedInEditor(), "settings-access");
+    await page.route("**/music/api/guilds/1/playback", (route) =>
+      route.fulfill({ json: { sleep_until: null } }));
+    await page.getByRole("link", { name: "Playback", exact: true }).click();
+    await page.getByRole("button", { name: "Set timer", exact: true }).press("Enter");
+    await page.getByText("Sleep timer updated.", { exact: true }).waitFor();
+    assert.equal(await focusedInEditor(), "timer-set");
+    await page.getByRole("link", { name: "Access & Channels", exact: true }).click();
+    assert.equal(await rule.isVisible(), true, "A timer change keeps Channel restrictions open");
     await page.evaluate(() => window.scrollTo(0, 0));
     if (width === 390 || width === 1440)
       await page.screenshot({
@@ -183,7 +217,7 @@ try {
   }
   assert.deepEqual(errors, []);
   console.log(
-    "Music dashboard: four pages, seven widths, Settings sections, save/reload, discard and menus passed.",
+    "Music dashboard: four pages, seven widths, Settings sections, save/reload, discard, keyboard focus and menus passed.",
   );
 } finally {
   await browser.close();

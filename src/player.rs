@@ -196,6 +196,7 @@ fn payload(
     catalog: &Catalog,
     session: &Session,
     stopped: bool,
+    with_cover: bool,
     artwork_url: Option<&str>,
 ) -> Result<serde_json::Value, Error> {
     let station = &catalog.stations[session.station];
@@ -205,7 +206,8 @@ fn payload(
         components.push(serde_json::json!({"type":10,"content":"Playback stopped. Use /play to start a station."}));
     } else {
         let track = &station.tracks[session.current.load(Ordering::SeqCst)];
-        if let Some(file) = &track.cover {
+        let cover = track.cover.as_ref().filter(|_| with_cover);
+        if let Some(file) = cover {
             let name = super::player_artwork::filename(file);
             let url = artwork_url
                 .map(str::to_owned)
@@ -219,7 +221,7 @@ fn payload(
         };
         let mut status = format!(
             "{}-# {} · {} · {}%{}",
-            if track.cover.is_none() {
+            if cover.is_none() {
                 format!("### {}\n{}\n", safe(&track.title), safe(&track.artist))
             } else {
                 String::new()
@@ -261,15 +263,40 @@ fn payload(
 pub async fn message(
     catalog: &Catalog,
     session: &Session,
+    with_cover: bool,
 ) -> Result<(serde_json::Value, Vec<CreateAttachment>), Error> {
-    let mut body = payload(catalog, session, false, None)?;
+    let mut body = payload(catalog, session, false, with_cover, None)?;
     let mut files = Vec::new();
     let track = &catalog.stations[session.station].tracks[session.current.load(Ordering::SeqCst)];
-    if track.cover.is_some() {
+    if with_cover && track.cover.is_some() {
         files.push(super::player_artwork::attachment(track).await?);
         body["attachments"] = serde_json::to_value(&files)?;
     }
     Ok((body, files))
+}
+
+/// Whether the player can carry its cover, which is an upload. Without Attach Files
+/// it shows the title and artist as text; the other permissions are required.
+fn cover_allowed(runtime: &super::runtime::Runtime) -> Result<bool, Error> {
+    let guild = runtime
+        .cache
+        .guild(runtime.guild)
+        .ok_or("The server is still loading.")?;
+    let voice = guild
+        .channels
+        .get(&runtime.channel)
+        .ok_or("Voice channel unavailable.")?;
+    let music = guild
+        .members
+        .get(&runtime.cache.current_user().id)
+        .ok_or("The server is still loading.")?;
+    let permissions = guild.user_permissions_in(voice, music);
+    if !permissions
+        .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS)
+    {
+        return Err("Check Music's View Channel, Send Messages and Embed Links permissions in the voice channel.".into());
+    }
+    Ok(permissions.contains(Permissions::ATTACH_FILES))
 }
 
 pub async fn post(
@@ -282,31 +309,9 @@ pub async fn post(
         .as_ref()
         .ok_or("Voice session unavailable. Use /play again.")?;
     let channel = runtime.channel;
-    {
-        let guild = ctx
-            .cache
-            .guild(runtime.guild)
-            .ok_or("The server is still loading.")?;
-        let voice = guild
-            .channels
-            .get(&channel)
-            .ok_or("Voice channel unavailable.")?;
-        #[allow(deprecated)]
-        let permissions = voice.permissions_for_user(&ctx.cache, ctx.cache.current_user().id)?;
-        let mut required =
-            Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS;
-        if catalog.stations[session.station].tracks[session.current.load(Ordering::SeqCst)]
-            .cover
-            .is_some()
-        {
-            required |= Permissions::ATTACH_FILES;
-        }
-        if !permissions.contains(required) {
-            return Err("Check Music's View Channel, Send Messages, Embed Links and Attach Files permissions in the voice channel.".into());
-        }
-    }
+    let with_cover = cover_allowed(runtime)?;
     remove(&ctx.http, session).await?;
-    let (body, files) = message(catalog, session).await?;
+    let (body, files) = message(catalog, session, with_cover).await?;
     let message = ctx.http.send_message(channel, files, &body).await.map_err(|error| {
         eprintln!("Could not post the voice-channel player: {error}");
         "Could not post the player in voice chat. Check Music's channel permissions and try /panel."
@@ -386,12 +391,24 @@ pub async fn refresh(http: &Http, catalog: &Catalog, session: &Arc<Session>, sto
         .as_ref();
     let update = async {
         let existing = panel_guard.as_ref().filter(|a| Some(&a.file) == file);
-        let mut body = payload(catalog, session, stopped, existing.map(|a| a.url.as_str()))?;
+        // A cover the message already has stays; only a new one is an upload.
+        let with_cover = existing.is_some()
+            || session
+                .runtime
+                .as_ref()
+                .is_none_or(|runtime| cover_allowed(runtime).unwrap_or(false));
+        let mut body = payload(
+            catalog,
+            session,
+            stopped,
+            with_cover,
+            existing.map(|a| a.url.as_str()),
+        )?;
         body["content"] = serde_json::Value::Null;
         body["embeds"] = serde_json::json!([]);
         let mut files = Vec::new();
         if existing.is_none() {
-            if file.is_some() {
+            if with_cover && file.is_some() {
                 let track = &catalog.stations[session.station].tracks
                     [session.current.load(Ordering::SeqCst)];
                 files.push(super::player_artwork::attachment(track).await?);
@@ -422,7 +439,7 @@ mod tests {
     fn v2_player_messages_and_button_events_keep_their_control_identity() {
         let catalog: Catalog = serde_json::from_str(include_str!("../catalog.json")).unwrap();
         let session = Session::new(0, 0, 123, Default::default(), None);
-        let body = payload(&catalog, &session, false, None).unwrap();
+        let body = payload(&catalog, &session, false, true, None).unwrap();
         let message = serde_json::json!({"id":"456","channel_id":"123","author":{"id":"789","username":"Music","discriminator":"0","avatar":null},"content":"","timestamp":"2026-11-01T20:00:00Z","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"pinned":false,"type":0,"embeds":[],"attachments":[],"components":body["components"],"flags":32768});
         let button: ComponentInteraction = serde_json::from_value(serde_json::json!({"id":"111","application_id":"222","channel_id":"123","token":"synthetic-interaction","version":1,"locale":"en-US","entitlements":[],"attachment_size_limit":8388608,"user":{"id":"789","username":"Test","discriminator":"0","avatar":null},"data":{"custom_id":"vozen:action:pause:123:1","component_type":2},"message":message})).unwrap();
         assert_eq!(button.message.components.len(), 2);
@@ -542,6 +559,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs media"]
     async fn track_changes_upload_native_covers_and_same_track_edits_keep_them() {
         use axum::{
             Router,
@@ -623,6 +641,126 @@ mod tests {
             same["components"][0]["components"][0]["items"][0]["media"]["url"],
             format!("https://cdn.discordapp.com/attachments/123/17/{}", names[0])
         );
+        server.abort();
+    }
+
+    /// A session in a server where everyone, Music included, has only `allowed`.
+    fn session_allowing(
+        allowed: Permissions,
+        panel: Option<Arc<super::super::PlayerPanel>>,
+    ) -> Session {
+        let (guild, channel) = (GuildId::new(1), ChannelId::new(123));
+        let cache = Arc::new(Cache::new());
+        let mut event: GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(Guild::default()).unwrap()).unwrap();
+        event.guild.id = guild;
+        event.guild.owner_id = UserId::new(9);
+        let mut everyone = Role::default();
+        everyone.id = RoleId::new(guild.get());
+        everyone.permissions = allowed;
+        event.guild.roles.insert(everyone.id, everyone);
+        let mut voice = GuildChannel::default();
+        voice.id = channel;
+        voice.guild_id = guild;
+        voice.kind = ChannelType::Voice;
+        event.guild.channels.insert(channel, voice);
+        let mut music = Member::default();
+        music.user.id = cache.current_user().id;
+        music.guild_id = guild;
+        event.guild.members.insert(music.user.id, music);
+        cache.update(&mut event);
+        let settings = vozen_music::skip::SettingsStore::load(
+            std::env::temp_dir().join(format!("vozen-player-{}.json", rand::random::<u64>())),
+        )
+        .unwrap();
+        let mut session = Session::new(0, 0, 1, Default::default(), panel);
+        session.runtime = Some(Arc::new(super::super::runtime::Runtime {
+            guild,
+            channel,
+            text: channel,
+            cache,
+            http: Arc::new(Http::new("synthetic-token")),
+            settings: Arc::new(tokio::sync::Mutex::new(settings)),
+            voice: std::sync::Weak::new(),
+            quality: Arc::default(),
+            quality_retry: Arc::default(),
+            recovery: Arc::default(),
+        }));
+        session
+    }
+
+    #[tokio::test]
+    #[ignore = "needs media"]
+    async fn the_panel_is_posted_without_a_cover_when_attach_files_is_missing() {
+        use axum::{
+            Router,
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        let catalog = Catalog::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let chat =
+            Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS;
+        let allowed = |permissions| {
+            let session = session_allowing(permissions, None);
+            cover_allowed(session.runtime.as_ref().unwrap())
+        };
+        assert!(allowed(chat | Permissions::ATTACH_FILES).unwrap());
+        assert!(!allowed(chat).unwrap());
+        let refusal = allowed(Permissions::VIEW_CHANNEL | Permissions::ATTACH_FILES).unwrap_err();
+        assert!(!refusal.to_string().contains("Attach Files"));
+
+        let shows_text_only = |body: &serde_json::Value, index: usize| {
+            let track = &catalog.stations[0].tracks[index];
+            assert!(track.cover.is_some());
+            let components = body["components"][0]["components"].as_array().unwrap();
+            assert!(components.iter().all(|component| component["type"] == 10));
+            let text = components[0]["content"].as_str().unwrap();
+            assert!(text.contains(&track.title) && text.contains(&track.artist));
+        };
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let recorded = recorded.clone();
+            async move {
+                assert_eq!(request.method(), "PATCH");
+                let content_type = request.headers()["content-type"].to_str().unwrap().to_owned();
+                let body = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+                recorded.lock().unwrap().push((content_type, body));
+                axum::Json(serde_json::json!({
+                    "id":"456", "channel_id":"123", "author":{"id":"789","username":"Music","discriminator":"0","avatar":null},
+                    "content":"", "timestamp":"2026-11-01T20:00:00Z", "edited_timestamp":null, "tts":false,
+                    "mention_everyone":false,"mentions":[],"mention_roles":[],"pinned":false,"type":0,"embeds":[],"attachments":[],"flags":32768
+                }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = serenity::http::HttpBuilder::new("synthetic-token")
+            .proxy(format!("http://{addr}"))
+            .ratelimiter_disabled(true)
+            .build();
+        let session = Arc::new(session_allowing(
+            chat,
+            Some(Arc::new(super::super::PlayerPanel {
+                channel: ChannelId::new(123),
+                message: MessageId::new(456),
+                update: tokio::sync::Mutex::new(None),
+            })),
+        ));
+        let (body, files) = message(&catalog, &session, false).await.unwrap();
+        assert!(files.is_empty());
+        shows_text_only(&body, 0);
+
+        // The next recording edits the same message and must not upload its cover either.
+        session.set_track(1).unwrap();
+        refresh(&http, &catalog, &session, false).await;
+        let records = requests.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].0.starts_with("application/json"));
+        let body: serde_json::Value = serde_json::from_slice(&records[0].1).unwrap();
+        assert_eq!(body["attachments"], serde_json::json!([]));
+        shows_text_only(&body, 1);
         server.abort();
     }
 
@@ -830,7 +968,7 @@ mod tests {
             "Previous: 2/4 votes · Next: 1/3 votes"
         );
         let catalog: Catalog = serde_json::from_str(include_str!("../catalog.json")).unwrap();
-        let card = payload(&catalog, &session, false, None).unwrap();
+        let card = payload(&catalog, &session, false, true, None).unwrap();
         assert!(
             card["components"][0]["components"][1]["content"]
                 .as_str()
@@ -869,7 +1007,7 @@ mod tests {
         let catalog: Catalog = serde_json::from_str(include_str!("../catalog.json")).unwrap();
         let mut policy = vozen_music::skip::SkipSettings::default();
         let session = Session::new(0, 0, 123, policy.clone(), None);
-        let card = payload(&catalog, &session, false, None).unwrap();
+        let card = payload(&catalog, &session, false, true, None).unwrap();
         let track = &catalog.stations[0].tracks[0];
         assert_eq!(card["flags"], 32768);
         assert!(card.get("embeds").is_none());
@@ -908,7 +1046,7 @@ mod tests {
         policy.mode = SkipMode::Majority;
         policy.majority_scope = vozen_music::skip::MajorityScope::Eligible;
         *session.policy.lock().unwrap() = policy;
-        let paused = payload(&catalog, &session, false, None).unwrap();
+        let paused = payload(&catalog, &session, false, true, None).unwrap();
         assert!(
             paused["components"][0]["components"][1]["content"]
                 .as_str()
@@ -919,14 +1057,14 @@ mod tests {
             paused["components"][1]["components"][2]["custom_id"],
             "vozen:action:resume:123:1"
         );
-        let stopped = payload(&catalog, &session, true, None).unwrap();
+        let stopped = payload(&catalog, &session, true, true, None).unwrap();
         assert_eq!(
             stopped["components"][0]["components"][0]["content"],
             "Playback stopped. Use /play to start a station."
         );
         let mut legacy = catalog.clone();
         legacy.stations[0].tracks[0].cover = None;
-        let legacy = payload(&legacy, &session, false, None).unwrap();
+        let legacy = payload(&legacy, &session, false, true, None).unwrap();
         assert_eq!(legacy["components"][0]["components"][0]["type"], 10);
         assert!(
             legacy["components"][0]["components"][0]["content"]
@@ -952,7 +1090,7 @@ mod tests {
             let session = Session::new(station_index, 0, 1, Default::default(), None);
             for (index, track) in station.tracks.iter().enumerate() {
                 session.current.store(index, Ordering::SeqCst);
-                let card = payload(&catalog, &session, false, None).unwrap();
+                let card = payload(&catalog, &session, false, true, None).unwrap();
                 let Some(cover) = track.cover.as_ref() else {
                     let component = &card["components"][0]["components"][0];
                     assert_eq!(component["type"], 10);
@@ -974,7 +1112,7 @@ mod tests {
                     format!("attachment://{name}")
                 );
             }
-            let stopped = payload(&catalog, &session, true, None).unwrap();
+            let stopped = payload(&catalog, &session, true, true, None).unwrap();
             assert!(
                 !stopped["components"][0]["components"]
                     .as_array()

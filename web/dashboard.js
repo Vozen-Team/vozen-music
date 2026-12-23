@@ -13,6 +13,7 @@ let csrf = "",
   viewerId = "",
   current = "",
   saving = false,
+  saveMessage = null,
   sequence = 0,
   acceptedUrl = location.href,
   serverList = [],
@@ -78,6 +79,7 @@ async function api(path, options = {}) {
       continue;
     }
     if (r.status === 401) {
+      if (path !== "/auth/logout") rememberLocation();
       signedOut();
       throw Object.assign(Error("Your session expired. Sign in again."), { status: 401 });
     }
@@ -129,6 +131,7 @@ function set(path, value) {
   const parts = path.split("."),
     key = parts.pop();
   parts.reduce((o, k) => o[k], draft)[key] = value;
+  saveMessage = null;
   persistDraft();
   updateSave();
 }
@@ -177,6 +180,15 @@ function persistDraft() {
 }
 function canLeaveServer() {
   return !saving && (!changed() || persistDraft());
+}
+// A new name or image waits in the Bot Profile form, not in the draft, until it is applied.
+function profileDirty() {
+  if (!draft || page !== "profile" || !profileView || profileView.loading) return false;
+  return $("profile-nick").value !== (profileView.saved.nick || "")
+    || ["avatar", "banner"].some((key) => $(`profile-${key}`).files.length > 0);
+}
+function canLeaveProfile() {
+  return !profileDirty() || confirm(t("Discard the profile changes you haven’t applied?"));
 }
 function button(text, action, primary = false) {
   const b = el("button", text, primary ? "primary" : "");
@@ -227,6 +239,31 @@ const lockedBehaviour = {
   volume: t("Without Premium, Music plays at 100%."),
   default_station: t("Without Premium, /play continues the last station."),
 };
+// Premium restrictions a server may still take off without Premium, and the
+// value that takes each one off. Must match ServerSettings::only_removes_restrictions.
+const restrictionsOff = {
+  voice_channel: null,
+  djs_only: false,
+  player_locked: false,
+  dj_roles: [],
+  voice_rules: { allow: false, channels: [] },
+  text_rules: { allow: false, channels: [] },
+};
+function removableRestriction(key) {
+  // Without DJs, a lock that stays on would let only managers through.
+  return Object.hasOwn(restrictionsOff, key)
+    && (key !== "dj_roles" || (!draft.djs_only && !draft.player_locked));
+}
+function restrictionOff(key) {
+  return JSON.stringify(draft[key]) === JSON.stringify(restrictionsOff[key]);
+}
+function removeRestriction(key) {
+  // Auto-join cannot run without its channel.
+  if (key === "voice_channel" && draft.radio_mode === "auto_join") draft.radio_mode = "session";
+  set(key, structuredClone(restrictionsOff[key]));
+  render();
+  $("music-save").focus({ preventScroll: true });
+}
 function field(path, label, type = "text", options = [], help = "") {
   const wrap = el("div", undefined, "music-field"),
     id = `field-${path.replaceAll(".", "-")}`;
@@ -249,6 +286,15 @@ function field(path, label, type = "text", options = [], help = "") {
         note.id = `${id}-locked`;
         described.push(note.id);
         copy.append(note);
+      }
+      // A channel rule is removed as a whole, from its channel list.
+      const restriction = path.replace(/\.channels$/, "");
+      if (removableRestriction(restriction) && !restrictionOff(restriction)) {
+        const remove = button(t("Remove restriction"), () => removeRestriction(restriction));
+        remove.classList.add("music-restriction-remove");
+        l.id = `${id}-label`;
+        remove.setAttribute("aria-describedby", l.id);
+        copy.append(remove);
       }
     }
   } else copy.append(l);
@@ -351,7 +397,7 @@ function field(path, label, type = "text", options = [], help = "") {
     hint.id = `${id}-help`;
     described.unshift(hint.id);
     // Keep the field's own description above any plan note.
-    copy.insertBefore(hint, copy.querySelector(".music-plan-note"));
+    copy.insertBefore(hint, copy.querySelector(".music-plan-note,.music-restriction-remove"));
   }
   if (described.length) input.setAttribute("aria-describedby", described.join(" "));
   wrap.append(copy, input);
@@ -482,7 +528,11 @@ function updateSave() {
   for (const c of document.querySelectorAll(
     "#editor input,#editor select,#editor button",
   ))
-    c.disabled = saving || !!c.closest("[data-music-premium-locked]");
+    c.disabled = saving
+      || (!!c.closest("[data-music-premium-locked]") && !c.classList.contains("music-restriction-remove"))
+      // While Discord applies the profile, its form waits for the answer.
+      || (!!profileView?.saving && profileView.form.contains(c));
+  if (page === "profile" && profileView) updateProfilePreview(profileView);
   for (const control of $("music-pages").querySelectorAll("button"))
     control.disabled = saving || !draft;
   const bar = $("music-savebar");
@@ -490,8 +540,31 @@ function updateSave() {
   bar.hidden = !changed() && !saving;
   $("music-save").disabled = saving || !changed();
   $("music-discard").disabled = saving;
-  bindMusicText($("music-save-status"), t(saving ? "Saving…" : "You have unsaved changes"));
+  const status = $("music-save-status");
+  const shown = saving ? null : saveMessage;
+  if (shown) status.dataset.kind = shown.kind;
+  else delete status.dataset.kind;
+  // The notice above already announces this message to screen readers.
+  status.setAttribute("aria-live", shown ? "off" : "polite");
+  bindMusicText(status, shown ? shown.text : t(saving ? "Saving…" : "You have unsaved changes"));
   $("server-select").disabled = saving;
+}
+// The notice sits at the top of the page, out of view from most settings, so
+// the save bar repeats why the changes were not saved.
+function saveNotice(message, kind) {
+  if (draft) saveMessage = { text: typeof message === "string" ? t(message) : message, kind };
+  notice(message, kind);
+}
+// Keyboard users continue from the control they used or, once it is hidden or
+// disabled, from the heading of what is on screen.
+function restoreFocus(id) {
+  const control = $(id);
+  let target = control;
+  if (!control || control.disabled || !control.getClientRects().length) {
+    target = document.querySelector(".settings-section:not([hidden]) > h2") || $("editor").querySelector("h1");
+    target.tabIndex = -1;
+  }
+  target.focus({ preventScroll: true });
 }
 async function save() {
   if (saving || !changed()) return;
@@ -504,6 +577,7 @@ async function save() {
   }
   const id = current, seq = sequence;
   saving = true;
+  saveMessage = null;
   updateSave();
   try {
     const result = await api(`/api/guilds/${id}/server-settings`, {
@@ -515,6 +589,7 @@ async function save() {
     draft = structuredClone(result.settings);
     baseline = JSON.stringify(draft);
     model.settings = structuredClone(draft);
+    model.session = result.session;
     persistDraft();
     notice(
       result.warning
@@ -522,45 +597,126 @@ async function save() {
         : t("Settings saved for this server."),
       result.warning ? "info" : "success",
     );
-    // Rebuilding the Bot Profile page would drop its unapplied name and images.
-    if (page === "profile") updateSave();
-    else render();
+    refreshPage();
   } catch (e) {
     if (e.status === 409 && seq === sequence) await rebaseDraft(id, seq);
-    else notice(e.message, "error");
+    else saveNotice(e.message, "error");
   } finally {
     saving = false;
     updateSave();
+    // The button was disabled and may be gone, which leaves the focus nowhere.
+    if ([document.body, $("music-save")].includes(document.activeElement)) restoreFocus("music-save");
   }
 }
-// Another manager saved first: carry this user's edited fields onto the latest
+// Shows new settings on the current page. Rebuilding the Bot Profile page would
+// drop its unapplied name and images.
+function refreshPage() {
+  if (page === "profile") updateSave();
+  else render();
+}
+// Every list in the settings holds ids, and their order has no meaning.
+function sameSetting(a, b) {
+  const plain = (value) => JSON.stringify(value, (key, item) => Array.isArray(item) ? [...item].sort() : item);
+  return plain(a) === plain(b);
+}
+// Carries my edits onto the latest saved settings. `kept` names the channel rules
+// where the other manager's version stays, `replaced` the settings we both
+// changed to different values, where mine wins.
+function mergeSettings(before, mine, latest) {
+  const settings = structuredClone(latest), kept = [], replaced = [];
+  const merge = (target, before, mine, latest, prefix) => {
+    for (const [key, value] of Object.entries(latest)) {
+      const path = prefix + key;
+      if (path === "revision" || sameSetting(mine[key], before[key])) continue;
+      if (Array.isArray(value)) {
+        target[key] = [
+          ...value.filter((id) => mine[key].includes(id) || !before[key].includes(id)),
+          ...mine[key].filter((id) => !before[key].includes(id) && !value.includes(id)),
+        ];
+      } else if (value && typeof value === "object") {
+        // The same channel ids mean the opposite once a list blocks instead of allows.
+        if (Object.hasOwn(value, "allow") && value.allow !== mine[key].allow && !sameSetting(value, before[key])) kept.push(path);
+        else {
+          // Once both switched the list the same way, the old ids no longer say who added what.
+          const switched = Object.hasOwn(value, "allow") && value.allow !== before[key].allow && value.allow === mine[key].allow;
+          merge(target[key], switched ? { ...before[key], channels: [] } : before[key], mine[key], value, `${path}.`);
+        }
+      } else {
+        if (value !== before[key] && value !== mine[key]) replaced.push(path);
+        target[key] = mine[key];
+      }
+    }
+  };
+  merge(settings, before, mine, latest, "");
+  return { settings, kept, replaced };
+}
+// Settings that can end up in `kept` or `replaced`. A setting with only two
+// choices cannot: two people who both change it choose the same value.
+const conflictLabels = {
+  default_station: t("Default station"),
+  volume: t("Default and current volume"),
+  radio_mode: t("Radio mode"),
+  voice_channel: t("Fixed voice channel"),
+  announcement_channel: t("Auto-join notification channel"),
+  voice_rules: t("Voice channels"),
+  text_rules: t("Text channels"),
+};
+function settingNames(paths) {
+  return { toString: () => new Intl.ListFormat(musicLocale).format(paths.map((path) => String(conflictLabels[path]))) };
+}
+// Another manager saved first: put this user's edits on top of the latest
 // settings, so nothing they or the other manager saved is silently lost.
 async function rebaseDraft(id, seq) {
-  const before = JSON.parse(baseline);
-  const mine = draft;
   let latest;
   try {
     latest = await api(`/api/guilds/${id}/server-settings`);
   } catch (e) {
-    notice(e.message, "error");
+    saveNotice(e.message, "error");
     return;
   }
   if (seq !== sequence) return;
-  const next = structuredClone(latest.settings);
-  for (const key of Object.keys(next)) {
-    if (key !== "revision" && JSON.stringify(mine[key]) !== JSON.stringify(before[key]))
-      next[key] = structuredClone(mine[key]);
-  }
+  const { settings, kept, replaced } = mergeSettings(JSON.parse(baseline), draft, latest.settings);
   model = latest;
   model.settings = structuredClone(latest.settings);
   baseline = JSON.stringify(latest.settings);
-  draft = next;
+  draft = settings;
   persistDraft();
-  render();
-  notice(t("Someone else saved these settings. Your changes were applied to the latest version; review them and save again."), "info");
+  refreshPage();
+  const messages = [];
+  if (changed()) messages.push(t("Someone else saved these settings. Your changes were applied to the latest version; review them and save again."));
+  else if (!kept.length) messages.push(t("Someone else already saved the same changes."));
+  if (kept.length) messages.push(t("Someone else changed these settings at the same time, so their version was kept: {settings}. Make your change there again if you still want it.", { settings: settingNames(kept) }));
+  if (replaced.length) messages.push(t("You both changed these settings, and your choice replaces theirs when you save: {settings}.", { settings: settingNames(replaced) }));
+  saveNotice(messages.reduce((first, second) => t("{first} {second}", { first, second })), "info");
+  // With nothing left to save there is no save bar to repeat the message.
+  if (!changed()) $("notice").scrollIntoView({ block: "nearest" });
+}
+const serverPath = /^\/music\/([1-9][0-9]*)$/;
+const returnKey = "music-return";
+// Signing in always leads to the server list, so this tab keeps the server page
+// where the session ended.
+function rememberLocation() {
+  if (!serverPath.test(location.pathname)) return;
+  try {
+    sessionStorage.setItem(returnKey, location.pathname + location.search);
+  } catch {
+    // Without storage the person picks the server again.
+  }
+}
+function returnToLocation() {
+  let saved = null;
+  try {
+    saved = sessionStorage.getItem(returnKey);
+    sessionStorage.removeItem(returnKey);
+  } catch {
+    return;
+  }
+  if (!saved || requestedServer() || !serverPath.test(saved.split("?")[0])) return;
+  acceptLocation(saved);
+  page = new URLSearchParams(location.search).get("page") || "overview";
 }
 function requestedServer() {
-  return /^\/music\/([1-9][0-9]*)$/.exec(location.pathname)?.[1]
+  return serverPath.exec(location.pathname)?.[1]
     || new URLSearchParams(location.search).get("server");
 }
 function pageLocation(target) {
@@ -605,12 +761,16 @@ function focusSettingsSection() {
 }
 function navigate(next) {
   if (!draft || saving) return;
+  // Opening Bot Profile again would rebuild the form and lose the same edits.
+  if (next === "profile" && profileDirty()) return closeSections(true);
+  if (!canLeaveProfile()) return;
   const url = pageLocation(next);
   const previous = page;
   page = url.searchParams.get("page") || "overview";
   acceptLocation(url);
   if (previous !== "settings" || page !== "settings") render();
   else showSettingsSection();
+  if (page === "overview") refreshSession();
   closeSections(false);
   if (!focusSettingsSection()) {
     $("main").scrollTop = 0;
@@ -720,7 +880,7 @@ function stationLibrary(editor) {
     return;
   }
   if (selected.id === "my") {
-    editor.append(card(t("A station that follows your listeners"), t("Four favorite selections for every discovery selection, using the people currently in the call. Each person has equal weight; dislikes exclude recordings. Use /like, /dislike and /library. My Station has no fixed tracklist.")));
+    editor.append(card(t("A station that follows your listeners"), t("Four favorite selections for every discovery selection, using the people currently in the call. Recordings that played recently wait their turn, so somebody with many favorites hears them more often than somebody with few; dislikes exclude recordings. Use /like, /dislike and /library. My Station has no fixed tracklist.")));
     editor.append(card(t("Only from Music’s approved catalog"), t("My Station chooses from the instrumental recordings in the stations above. Like tracks to shape future selections, or dislike them to exclude them while you are in the call. Manage your ratings with /library. Uploads, external links and tracks outside the catalog are not accepted.")));
     return;
   }
@@ -902,12 +1062,11 @@ function premiumCallout(text) {
   return c;
 }
 
-function renderOverview(editor) {
-  const layout = el("div", undefined, "overview-layout");
-  const choices = card(t("Your choices"));
-  choices.classList.add("overview-choices");
+function stationName(id) {
+  return catalog.find(item => item.id === id)?.name || (id === "my" ? t("My Station") : id);
+}
+function sessionStatus() {
   const { session } = model;
-  const station = id => catalog.find(item => item.id === id)?.name || (id === "my" ? t("My Station") : id);
   const state = !session || session.active === false ? "Idle" : session.paused ? "Paused" : "Playing";
   const live = el("section", undefined, "overview-session");
   const playback = el("div", undefined, "overview-session-copy");
@@ -917,17 +1076,38 @@ function renderOverview(editor) {
   if (state === "Idle") {
     context.append(el("span", t("Start in Discord")), el("code", "/play"));
   } else {
-    context.append(el("span", station(session.station)), el("strong", t("{volume}% volume", { volume: session.volume })));
+    context.append(el("span", stationName(session.station)), el("strong", t("{volume}% volume", { volume: session.volume })));
   }
   live.append(playback, context);
   live.dataset.state = state;
+  return live;
+}
+// Recordings change and people use Discord while this page stays open. Only the
+// session is read again, so settings, the draft and the focus stay as they are.
+async function refreshSession() {
+  const id = current, seq = sequence, before = model.session;
+  let result;
+  try {
+    result = await api(`/api/guilds/${id}/session`);
+  } catch {
+    return; // The last known state stays on screen.
+  }
+  // A save or a timer change that answered meanwhile is newer.
+  if (seq !== sequence || id !== current || model.session !== before) return;
+  model.session = result.session;
+  document.querySelector(".overview-session")?.replaceWith(sessionStatus());
+}
 
+function renderOverview(editor) {
+  const layout = el("div", undefined, "overview-layout");
+  const choices = card(t("Your choices"));
+  choices.classList.add("overview-choices");
   const mode = { session: t("Session"), always: "24/7", auto_join: t("Auto-join") }[draft.radio_mode];
   const skipAccess = draft.skip.access === "moderators" ? t("Moderators only") : t("Call members");
   const skipMode = draft.skip.mode === "majority" ? t("Majority vote") : t("One click");
   const summaries = {
     // Locked volume is not applied: Music plays at 100% without Premium.
-    playback: t("{station} · {volume}% · {mode}", { station: station(draft.default_station), volume: sharedMusicControlsLocked() ? 100 : draft.volume, mode }),
+    playback: t("{station} · {volume}% · {mode}", { station: stationName(draft.default_station), volume: sharedMusicControlsLocked() ? 100 : draft.volume, mode }),
     access: t("Skip · {access} · {mode}", { access: skipAccess, mode: skipMode }),
     community: draft.statistics ? t("Tracking allowed") : t("Tracking off"),
   };
@@ -944,7 +1124,7 @@ function renderOverview(editor) {
   if (plansApply()) side.append(planSummary());
   side.append(choices, profileMiniature());
   layout.append(stationShortcut(), side);
-  editor.append(live, layout);
+  editor.append(sessionStatus(), layout);
 }
 
 function stationShortcut() {
@@ -1086,16 +1266,19 @@ function renderSettings(editor) {
         cancel,
       }),
     });
+    // The radio may have started after this server was opened.
+    if (!model.session && seq === sequence) await refreshSession();
     if (seq === sequence && id === current && draft) {
-      if (model.session) model.session.sleep_until = result.sleep_until;
+      if (model.session) model.session = { ...model.session, sleep_until: result.sleep_until };
       notice(t("Sleep timer updated."), "success");
-      render();
+      refreshPage();
     }
   };
-  timer.append(
-    button(t("Set timer"), () => timerAction(false)),
-    button(t("Cancel timer"), () => timerAction(true)),
-  );
+  const setTimer = button(t("Set timer"), () => timerAction(false));
+  setTimer.id = "timer-set";
+  const cancelTimer = button(t("Cancel timer"), () => timerAction(true));
+  cancelTimer.id = "timer-cancel";
+  timer.append(setTimer, cancelTimer);
   playback.append(timer);
 
   access.append(
@@ -1175,9 +1358,15 @@ function renderSettings(editor) {
   loadPersonal(current, sequence, preferences, ranking);
 }
 
+let renderedView = "";
 function render() {
   stopBrowserPreview();
   const editor = $("editor");
+  // Rebuilding the page that is already open must not lose the reader's place.
+  const view = `${current}/${page}`, rebuilding = view === renderedView;
+  const rulesOpen = rebuilding && !!editor.querySelector(".settings-channel-rules")?.open;
+  const focusId = rebuilding && editor.contains(document.activeElement) ? document.activeElement.id : "";
+  renderedView = view;
   editor.replaceChildren();
   $("music-pages").replaceChildren();
   for (const [key, label] of Object.entries(pages)) {
@@ -1216,16 +1405,21 @@ function render() {
   status.setAttribute("role", "status");
   const discard = button(t("Discard"), () => {
     draft = JSON.parse(baseline);
+    saveMessage = null;
     persistDraft();
-    render();
+    refreshPage();
+    restoreFocus("music-discard");
   });
   discard.id = "music-discard";
   const saveButton = button(t("Save changes"), save, true);
   saveButton.id = "music-save";
   bar.append(status, discard, saveButton);
   editor.append(bar);
+  if (rulesOpen) editor.querySelector(".settings-channel-rules").open = true;
   dependent();
   updateSave();
+  // While saving every control is disabled: save() restores the focus afterwards.
+  if (focusId && !saving) restoreFocus(focusId);
 }
 function normalizedProfileText(value) {
   const groups = { o: "0οоòóôõö", i: "1!іíìîï", e: "3еéèêë", a: "4@аàáâãä", s: "5$", t: "7τт", c: "çс", u: "ùúûü", n: "ñ", g: "ɡ" };
@@ -1343,7 +1537,7 @@ function updateProfilePreview(view) {
     ? musicValidityMessage(invalid)
     : view.pending ? t("Preparing your image preview…") : "");
   view.error.hidden = !view.error.textContent;
-  view.apply.disabled = view.loading || !!view.pending || !!view.saving || !!invalid;
+  view.apply.disabled = saving || view.loading || !!view.pending || !!view.saving || !!invalid || !profileDirty();
 }
 function profileImageUrl(profile, guild, key) {
   const hash = profile[key], bot = profile.bot_id;
@@ -1357,6 +1551,13 @@ async function readProfileFile(file) {
     const reader = new FileReader(); reader.onload = () => resolve(reader.result);
     reader.onerror = () => reject(Error("The image could not be read.")); reader.readAsDataURL(file);
   });
+}
+// Covers servers the person left too, so it works without a server to manage.
+async function deleteEverywhere() {
+  if (!confirm(t("Do you want to delete your likes, dislikes, recorded time and leaderboard choice in every server, including servers you left? Time tracking turns off everywhere. Track totals without your name stay. This can’t be undone."))) return false;
+  await api("/api/me/erase", { method: "POST" });
+  notice(t("Your Music data was deleted in every server."), "success");
+  return true;
 }
 async function loadPersonal(id, seq, panel, leaderboard, focusId) {
   const connected = () => seq === sequence && current === id && panel.isConnected;
@@ -1421,12 +1622,25 @@ async function loadPersonal(id, seq, panel, leaderboard, focusId) {
       { privacy: { enabled: true, visible: !visible } },
       "community-visibility",
     ));
+    const everywhere = button(t("Delete my data in every server"), async () => {
+      if (pending || saving) return;
+      pending = true;
+      everywhere.disabled = true;
+      try {
+        if (await deleteEverywhere() && connected()) await loadPersonal(id, seq, panel, leaderboard);
+      } finally {
+        pending = false;
+        everywhere.disabled = saving;
+      }
+    });
+    everywhere.disabled = saving;
     const removal = el("details", undefined, "settings-data-removal");
     removal.append(el("summary", t("Delete your data")));
     const removalActions = el("div", undefined, "settings-actions");
     removalActions.append(
       action(t("Erase my recorded time"), { erase_statistics: true }),
       action(t("Delete my likes and dislikes"), { clear_ratings: true }),
+      everywhere,
     );
     removal.append(el("p", t("Erasing your time also turns off tracking. Your song ratings can be deleted separately.")), removalActions);
     panel.replaceChildren(tracking, visibility, removal);
@@ -1436,8 +1650,9 @@ async function loadPersonal(id, seq, panel, leaderboard, focusId) {
     for (const [user, seconds] of ranking.rows) {
       const row = el("li");
       const entry = el("div");
-      const member = el("span", user === viewerId ? t("You") : t("Member"));
-      if (user !== viewerId) member.append(el("small", t("Discord ID {id}", { id: user })));
+      const name = ranking.names?.[user];
+      const member = el("span", user === viewerId ? t("You") : name || t("Member"));
+      if (user !== viewerId && !name) member.append(el("small", t("Discord ID {id}", { id: user })));
       entry.append(
         member,
         el("strong", t("{minutes} min", { minutes: Math.floor(seconds / 60) })),
@@ -1495,11 +1710,13 @@ async function loadProfile(id, seq) {
 async function saveProfile(reset) {
   const view = profileView;
   if (view.saving) return;
-  if (!reset && (view.loading || view.pending || !view.form.reportValidity())) return;
+  if (!reset && (view.loading || view.pending || !view.form.reportValidity() || !profileDirty())) return;
   const id = current,
     body = { reset };
   if (!reset) {
-    body.nick = $("profile-nick").value;
+    // Changing the name needs a permission that new images do not.
+    const nick = $("profile-nick").value;
+    if (nick !== (view.saved.nick || "")) body.nick = nick;
     for (const key of ["avatar", "banner"]) {
       const file = $(`profile-${key}`).files[0];
       if (file) {
@@ -1610,6 +1827,7 @@ async function loadServer(id) {
   notice("");
   baseline = "";
   draft = null;
+  saveMessage = null;
   $("server-picker").hidden = true;
   $("sidebar").hidden = false;
   renderServers();
@@ -1645,8 +1863,10 @@ async function loadServer(id) {
         draft = saved;
         let dropped = false;
         if (sharedMusicControlsLocked()) {
-          // Locked Premium settings cannot be saved here: keep their saved values.
+          // Locked Premium settings cannot be saved here, except to take a
+          // restriction off: keep their saved values.
           for (const key of [...premiumFields, "voice_rules", "text_rules"]) {
+            if (removableRestriction(key) && restrictionOff(key)) continue;
             if (JSON.stringify(draft[key]) !== JSON.stringify(data.settings[key])) {
               draft[key] = structuredClone(data.settings[key]);
               dropped = true;
@@ -1695,14 +1915,18 @@ async function refreshServers() {
         const invite = $("picker-invite").cloneNode(true);
         invite.removeAttribute("id");
         invite.classList.add("install");
-        $("empty").append(invite);
+        $("refresh").after(invite);
       }
       $("empty").hidden = false;
       return;
     }
+    returnToLocation();
     const wanted = requestedServer();
     if (serverList.some((s) => s.id === wanted)) await loadServer(wanted);
-    else showServerPicker();
+    else {
+      showServerPicker();
+      if (wanted) notice(t("The server you opened isn’t in this list. Vozen Music must be installed there and you need Manage Server permission."));
+    }
   } catch (e) {
     showLoading(null);
     notice(e.message, "error", e.status === 401 ? null : refreshServers);
@@ -1718,20 +1942,24 @@ function closeSections(focus) {
 $("server-select").addEventListener("change", (e) => {
   const destination = e.target.value;
   e.target.value = current;
-  if (!canLeaveServer()) return;
+  if (destination === current || !canLeaveServer() || !canLeaveProfile()) return;
   if (destination === "__choose_server__") showServerPicker();
-  else if (destination !== current) loadServer(destination);
+  else loadServer(destination);
 });
+let leaving = false;
 $("product-switcher").addEventListener("change", (e) => {
+  const product = e.target.value;
+  e.target.value = "music";
   if (
     saving ||
-    (changed() && !confirm(t("Your draft is kept in this browser. Leave Music?")))
-  ) {
-    e.target.value = "music";
-    return;
-  }
+    // One question is enough: an unsaved settings draft stays in this browser.
+    (profileDirty()
+      ? !canLeaveProfile()
+      : changed() && !confirm(t("Your draft is kept in this browser. Leave Music?")))
+  ) return;
+  leaving = true;
   location.assign(
-    e.target.value === "tts"
+    product === "tts"
       ? "https://vozen.org/dashboard.html"
       : "https://vozen.org/panel/features/",
   );
@@ -1748,6 +1976,17 @@ $("sidebar").addEventListener("keydown", (e) => {
   }
 });
 $("refresh").addEventListener("click", refreshServers);
+$("delete-everywhere").addEventListener("click", async (e) => {
+  const control = e.currentTarget;
+  control.disabled = true;
+  try {
+    await deleteEverywhere();
+  } catch (error) {
+    notice(error.message, "error");
+  } finally {
+    control.disabled = false;
+  }
+});
 $("logout").addEventListener("click", async () => {
   try {
     await api("/auth/logout", { method: "POST" });
@@ -1757,7 +1996,10 @@ $("logout").addEventListener("click", async () => {
   }
 });
 window.addEventListener("beforeunload", (e) => {
-  if (changed()) {
+  // The product menu has already asked. Its answer counts for this exit only.
+  const agreed = leaving;
+  leaving = false;
+  if (!agreed && (changed() || profileDirty())) {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -1778,10 +2020,16 @@ $("langPanel").addEventListener("click", event => {
   $("langBtn").focus();
 });
 window.addEventListener("pagehide", stopBrowserPreview);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && draft) refreshSession();
+});
 window.addEventListener("popstate", () => {
   if (!viewerId) return;
+  // The skip link changes only the fragment, so the page stays as it is.
+  const accepted = new URL(acceptedUrl);
+  if (location.pathname + location.search === accepted.pathname + accepted.search) return;
   const wanted = requestedServer();
-  if (saving || (wanted !== current && !canLeaveServer())) {
+  if (saving || (wanted !== current && !canLeaveServer()) || !canLeaveProfile()) {
     acceptLocation(acceptedUrl);
     return;
   }
@@ -1802,6 +2050,7 @@ window.addEventListener("popstate", () => {
   }
   if (!Object.hasOwn(pages, page)) page = "overview";
   render();
+  if (page === "overview") refreshSession();
   if (!focusSettingsSection()) {
     $("main").scrollTop = 0;
     $("main").focus();

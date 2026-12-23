@@ -6,6 +6,7 @@ use symphonia::core::{
 use vozen_music::Catalog;
 
 #[test]
+#[ignore = "needs media"]
 fn every_bundled_recording_decodes_with_the_playback_codec_library() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let catalog = Catalog::load(root).unwrap();

@@ -36,8 +36,10 @@ try{
   assert.equal(await page.locator('#editor h1').innerText(),'Vozen Rain');
   assert.equal(await page.getByRole('link',{name:'All stations',exact:true}).count(),1);
   assert.equal(await page.locator('.station-album-header .album-back').count(),1);
-  assert.equal(await page.locator('.station-album-header').evaluate(e=>getComputedStyle(e.closest('main')).paddingTop),'0px');
-  const geometry=await page.locator('.station-album-header').evaluate(hero=>{
+  const albumHeader=page.locator('#editor .station-album-header');
+  await albumHeader.waitFor({state:'visible'});
+  assert.equal(await albumHeader.evaluate(e=>getComputedStyle(e.closest('main')).paddingTop),'0px');
+  const geometry=await albumHeader.evaluate(hero=>{
    const cover=hero.querySelector('img').getBoundingClientRect(),banner=hero.getBoundingClientRect();
    const cell=document.querySelector('.track-number:has(.track-preview)').getBoundingClientRect(),play=document.querySelector('.track-preview').getBoundingClientRect();
    return {imageWidth:cover.width,bannerWidth:banner.width,imageHeight:cover.height,bannerHeight:banner.height,leftGap:play.left-cell.left,topGap:play.top-cell.top,gradient:getComputedStyle(hero,'::after').backgroundImage};

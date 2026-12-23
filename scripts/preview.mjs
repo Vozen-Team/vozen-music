@@ -46,6 +46,8 @@ let settings = {
   tips: false,
   statistics: false,
 };
+// What plays in Discord. A check starts it with PUT .../session, which only this fixture has.
+let session = null;
 let personal = {
   privacy: { enabled: false, visible: false },
   seconds: 0,
@@ -75,6 +77,11 @@ const server = http.createServer(async (req, res) => {
       csrf: "local-fixture",
       user: { id: "1", username: "Local preview" },
     });
+  if (p === "/music/api/me/erase" && req.method === "POST") {
+    personal = { privacy: { enabled: false, visible: false }, seconds: 0, ratings: {} };
+    res.writeHead(204, { "Cache-Control": "no-store" });
+    return res.end();
+  }
   if (p === "/music/api/guilds")
     return json({ guilds: [{ id: "1", name: "Example server" }] });
   if (p === "/music/api/stations")
@@ -83,7 +90,10 @@ const server = http.createServer(async (req, res) => {
     const id = p.split("/")[4];
     const track = stations.flatMap(s => s.tracks).find(t => t.id === id);
     if (!track) return json({ error: "Recording not found." }, 404);
-    const file = path.join(libraryRoot, "media", track.file), size = fs.statSync(file).size;
+    const file = path.join(libraryRoot, "media", track.file);
+    const info = await fs.promises.stat(file).catch(() => null);
+    if (!info?.isFile()) return json({ error: "Recording unavailable in local preview." }, 404);
+    const size = info.size;
     const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || "");
     const start = match ? Number(match[1]) : 0, end = match && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
     if (start > end || start >= size) { res.writeHead(416, { "Content-Range": `bytes */${size}` }); res.end(); return; }
@@ -91,15 +101,23 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(match ? 206 : 200, { "Content-Type": type, "Content-Length": end - start + 1, "Accept-Ranges": "bytes", ...(match ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {}) });
     if (req.method === "HEAD") { res.end(); return; }
     const stream = fs.createReadStream(file, { start, end });
+    stream.on("error", () => res.destroy());
     res.on("close", () => stream.destroy()); stream.pipe(res); return;
   }
   // Layout fixture: original covers stand in for production's resized thumbnails.
   if (p.startsWith("/music/thumbnails/")) {
     const name = path.basename(p, ".webp") + ".png";
-    const track = stations.flatMap(s => s.tracks).find(t => t.cover && path.basename(t.cover) === name);
-    if (!track) { res.writeHead(404); res.end(); return; }
+    const station = stations.find(s => s.tracks.some(t => t.cover && path.basename(t.cover) === name));
+    if (!station) { res.writeHead(404); res.end(); return; }
+    const track = station.tracks.find(t => t.cover && path.basename(t.cover) === name);
+    // A code-only checkout has the station artwork but not the media library.
+    const cover = await fs.promises.readFile(path.join(libraryRoot, track.cover)).catch(() => null);
+    if (!cover) {
+      res.writeHead(302, { Location: station.cover, "Cache-Control": "no-store" });
+      res.end(); return;
+    }
     res.setHeader("Content-Type", "image/png");
-    res.end(fs.readFileSync(path.join(libraryRoot, track.cover))); return;
+    res.end(cover); return;
   }
   if (p.startsWith("/music/api/guilds/1/")) {
     const action = p.split("/").at(-1);
@@ -130,6 +148,7 @@ const server = http.createServer(async (req, res) => {
         if (body.volume < 0 || body.volume > 100)
           return json({ error: "Volume must be 0–100." }, 400);
         settings = { ...body, revision: settings.revision + 1 };
+        if (session) session.volume = settings.volume;
       }
       return json({
         settings,
@@ -141,9 +160,13 @@ const server = http.createServer(async (req, res) => {
           { id: "4", name: "Lounge", voice: true },
           { id: "5", name: "music", voice: false },
         ],
-        session: null,
+        session,
         ...previewAccess(),
       });
+    }
+    if (action === "session") {
+      if (req.method === "PUT") session = body.session;
+      return json({ session });
     }
     if (action === "personal") {
       if (body.privacy) personal.privacy = body.privacy;
@@ -156,8 +179,14 @@ const server = http.createServer(async (req, res) => {
       if (body.clear_ratings) personal.ratings = {};
       return json(personal);
     }
-    if (action === "community") return json({ rows: [] });
+    if (action === "community")
+      return json({ rows: [["200000000000000002", 5400], ["200000000000000003", 600]],
+        names: { "200000000000000002": "Night owl <b>", "200000000000000003": null } });
     if (action === "track-listening") return json({ enabled: settings.statistics, top: null });
+    if (action === "playback" && session) {
+      session.sleep_until = body.cancel ? 0 : Math.floor(Date.now() / 1000) + body.minutes * 60;
+      return json({ sleep_until: session.sleep_until });
+    }
     if (action === "playback")
       return json(
         {
@@ -186,9 +215,13 @@ const server = http.createServer(async (req, res) => {
     "/music": "web/dashboard.html",
     "/music/dashboard": "web/dashboard.html",
     "/music/": "web/dashboard.html",
-    "/music/avatar.png": "assets/brand/v4/vozen-music-avatar.png",
+    "/music/avatar.png": "web/avatar-256.png",
     "/music/css/global-nav-v1.css": "web/global-nav-v1.css",
     "/music/header-font.woff2": "web/header-font.woff2",
+    "/music/assets/fonts/unbounded-brand-latin.woff2": "web/header-font.woff2",
+    "/music/assets/fonts/outfit-400-latin.woff2": "web/outfit.woff2",
+    ...Object.fromEntries(["gb","pt","fr","es","de","tr","sa","tw","ru","kr"].map(flag =>
+      [`/music/assets/flags-v2/${flag}.svg`, `web/flags/${flag}.svg`])),
     "/music/assets/fonts/unbounded-500-latin.woff2": "assets/fonts/unbounded-500-latin.woff2",
     "/music/assets/fonts/unbounded-500-latin-ext.woff2": "assets/fonts/unbounded-500-latin-ext.woff2",
   };

@@ -126,6 +126,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "needs media"]
     fn all_recordings_have_supported_centered_text_and_dreams_matches_the_approved_composition() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let catalog = vozen_music::Catalog::load(root).unwrap();

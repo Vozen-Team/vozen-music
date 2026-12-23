@@ -12,9 +12,11 @@ Install `vozen-music.service` in `/etc/systemd/system`, reload systemd, and enab
 
 The existing Caddy configuration uses its persisted JSON API configuration and `--resume`; its historical Caddyfile is not authoritative. Add a path-specific reverse proxy for `/music` and `/music/*` under the existing `api.vozen.org` host, preserving all other routes and TLS settings. Give this route `@id: vozen_music`, forward to `127.0.0.1:8790`, and use Caddy's Etag/If-Match protection when inserting it. Keep a private copy of the preceding config. Rollback removes only that route through `/id/vozen_music`; do not restore a whole old config over concurrent changes.
 
-Acceptance: exact active image, `vozen-music.service` active, Discord gateway connected, `/music/health` returns 200 over HTTPS, unauthenticated settings return 401, OAuth redirect and secure cookies match the configured origin, and existing TTS/Helper health remains healthy. Test a real Discord login, a manager settings read/save, and persisted settings after a Music-only restart. Reboots and long-running voice playback require separate evidence.
+Acceptance: exact active image, `vozen-music.service` active, Discord gateway connected, `/music/health` returns 200 over HTTPS with `status` `ok`, unauthenticated settings return 401, OAuth redirect and secure cookies match the configured origin, and existing TTS/Helper health remains healthy. Test a real Discord login, a manager settings read/save, and persisted settings after a Music-only restart. Reboots and long-running voice playback require separate evidence.
 
-Rollback: stop `vozen-music.service` before restarting the previously validated local Music container. Preserve the VPS `data` directory; copy newer settings back before resuming local use. The initial remote service has no previous production release. For later upgrades, retain the previous image and configuration and restore `MUSIC_IMAGE` before restarting the service. JSON settings currently have no migration. Playback and web sessions are not restored after a restart; users must sign in and run `/play` again.
+`/music/health` always answers 200. Its `status` is `degraded` while Discord is disconnected (`gateway` is `false`) or while the session map has been locked for 60 seconds (`sessions_stuck` is `true`). After 120 seconds Music exits, systemd starts it again and the saved playbacks resume. Failed commands and buttons leave one log line with the server id, at most once a minute for the same error in the same server.
+
+Rollback: stop `vozen-music.service` before restarting the previously validated local Music container. Preserve the VPS `data` directory; copy newer settings back before resuming local use. The initial remote service has no previous production release. For later upgrades, retain the previous image and configuration and restore `MUSIC_IMAGE` before restarting the service. JSON settings currently have no migration. Saved playbacks resume after a restart. Web sessions do not, so dashboard users must sign in again.
 
 This installation does not add Music to existing cloud backup jobs. Those jobs' existing scope is unchanged. Preserve a consistent private copy of the settings and credentials when extending the backup plan.
 
@@ -26,7 +28,7 @@ An hourly job, first run right after connecting, deletes every server recorded 3
 
 ## Plan access candidate
 
-Music reads the existing central resolver using signed, guild-scoped requests. Set both `MUSIC_ENTITLEMENT_URL` and `MUSIC_ENTITLEMENT_SECRET` to enable the gates. With neither configured, the current access rules apply. The bot does not process payments, provision seats, or read the billing database.
+Music reads the existing central resolver using signed, guild-scoped requests. Set both `MUSIC_ENTITLEMENT_URL` and `MUSIC_ENTITLEMENT_SECRET` to enable the gates. With neither configured, the current access rules apply. The bot does not process payments, provision seats, or read the billing database. While the resolver does not answer, people can still start ordinary stations and those changes do not count towards the daily limit. My Station, skip and volume need a confirmed plan.
 
 An active Plus member in a Music voice channel raises that call's target audio bitrate from 64 to 128 kbps, capped by the voice channel, and qualifies its starts for priority. Music rechecks membership and periodically refreshes access during playback. Server Premium qualifies independently of membership.
 

@@ -130,8 +130,50 @@ try {
   assert.equal(await page.locator("#field-tips").isChecked(), !saved.tips);
   await page.locator("#music-discard").click();
 
+  // A server whose Premium ended can take its old restrictions off, and nothing else.
+  await page.evaluate(async () => {
+    const url = "/music/api/guilds/1/server-settings";
+    const { settings } = await fetch(url).then((r) => r.json());
+    await fetch(url, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": "local-fixture" },
+      body: JSON.stringify({
+        ...settings, volume: 60, radio_mode: "auto_join", voice_channel: "4", announcement_channel: "5",
+        voice_rules: { allow: true, channels: ["4"] }, djs_only: true, dj_roles: ["2"],
+      }),
+    });
+  });
+  const remove = (id) => page.locator(".music-field", { has: page.locator(`[id="${id}"]`) })
+    .getByRole("button", { name: "Remove restriction" });
+  await open(page, "free", "?page=settings");
+  for (const id of ["field-volume", "field-default_station", "field-announcements", "field-announcement_channel"])
+    assert.equal(await remove(id).count(), 0, `${id} is not a restriction`);
+  await remove("field-voice_channel").click();
+  assert.equal(await page.locator("#field-voice_channel").inputValue(), "");
+  assert.equal(await page.locator("#field-radio_mode").inputValue(), "session", "Auto-join ends with its channel");
+  await page.locator('a[data-settings-section="access"]').click();
+  assert.equal(await remove("field-player_locked").count(), 0, "a setting at its default has nothing to remove");
+  assert.equal(await remove("field-dj_roles").count(), 0, "DJ roles stay while only DJs may control the player");
+  await remove("field-djs_only").click();
+  await remove("field-dj_roles").click();
+  await page.locator(".settings-channel-rules summary").click();
+  await remove("field-voice_rules-channels").click();
+  assert.equal(await page.locator(".settings-channel-rules").evaluate((d) => d.open), true);
+  assert.equal(await page.locator("#field-voice_rules-allow").isDisabled(), true, "the rule itself stays locked");
+  await page.reload();
+  await page.locator("#editor").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#notice").textContent(), "Your unsaved draft was restored.");
+  await page.locator("#music-save").click();
+  await page.locator("#music-savebar").waitFor({ state: "hidden" });
+  const cleared = await page.evaluate(() =>
+    fetch("/music/api/guilds/1/server-settings").then((r) => r.json()).then((d) => d.settings));
+  assert.deepEqual(
+    [cleared.voice_channel, cleared.radio_mode, cleared.voice_rules, cleared.djs_only, cleared.dj_roles, cleared.volume],
+    [null, "session", { allow: false, channels: [] }, false, [], 60],
+  );
+
   assert.deepEqual(errors, []);
-  console.log("Plan UI: Free/Plus locks match the server list, free fields still save, Premium editable, no plan markup when plans are off, overview and profile copy, unknown plan and locked drafts passed.");
+  console.log("Plan UI: Free/Plus locks match the server list, free fields still save, Premium editable, no plan markup when plans are off, overview and profile copy, unknown plan, locked drafts and removed restrictions passed.");
 } finally {
   await browser.close();
   servers.forEach((s) => s.kill());

@@ -173,6 +173,12 @@ try {
   await page.getByRole("button", { name: "Refresh servers" }).click();
   await page.getByRole("heading", { name: "No servers to manage yet" }).waitFor();
   assert.equal(await emptyInvite.count(), 1, "Refreshing an empty list keeps one install link");
+  // Someone with no server to manage can still delete their data.
+  const erased = page.waitForRequest(request =>
+    request.method() === "POST" && request.url().endsWith("/music/api/me/erase"));
+  await page.getByRole("button", { name: "Delete my data in every server" }).click();
+  await erased;
+  await page.locator("#notice", { hasText: "Your Music data was deleted in every server." }).waitFor();
   await page.getByRole("button", { name: "Site language" }).click();
   await page.locator('#langPanel [data-lang="pt"]').click();
   await page.getByRole("button", { name: "Atualizar servidores" }).waitFor();
