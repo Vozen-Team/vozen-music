@@ -1070,13 +1070,11 @@ impl Bot {
             ) {
                 let name = &self.catalog.stations[station].name;
                 return Ok(if current.paused.load(Ordering::SeqCst) {
-                    format!("{name} is paused here. Use /resume to continue.")
+                    format!("{name}{}", crate::usage::PAUSED_HERE)
                 } else if keep_saved {
                     return Err(crate::access::PLAN_UNAVAILABLE.into());
                 } else {
-                    format!(
-                        "{name} is already playing here. Skipping needs Vozen Plus or an active Vozen Premium server."
-                    )
+                    format!("{name}{}", crate::usage::PLAYING_HERE)
                 });
             }
         }
@@ -1507,6 +1505,7 @@ impl Bot {
                     )
                     .await?;
                 if message != ALREADY_CONNECTED {
+                    self.record_auto_join(guild).await;
                     announce_auto_join(&ctx.http, ChannelId::new(text), message).await?;
                 }
             }
@@ -1868,7 +1867,7 @@ impl Bot {
         if name == "leaderboard" {
             let store = self.settings.lock().await;
             if !store.db.settings(g.get())?.statistics {
-                return Ok(Some("Statistics are disabled for this server.".into()));
+                return Ok(Some(crate::usage::STATISTICS_OFF.into()));
             }
             let rows = store.db.leaderboard(g.get())?;
             let lines = rows
@@ -1999,6 +1998,7 @@ impl Bot {
                 return Err("Settings changed. Try again.".into());
             }
             store.save(g.get(), config)?;
+            crate::usage::record_setup(&store, g);
             return Ok(Some(format!("Radio mode saved: {mode:?}.")));
         }
         Ok(None)

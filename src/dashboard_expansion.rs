@@ -351,6 +351,7 @@ async fn save_expanded(
         ));
     }
     let saved = store.save(guild.get(), settings).map_err(storage_error)?;
+    crate::usage::record_setup(&store, guild);
     let mut warning = None;
     if let Some(s) = &active {
         *s.policy.lock().map_err(|_| unavailable())? = saved.skip.clone();

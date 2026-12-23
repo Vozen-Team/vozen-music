@@ -103,6 +103,13 @@ impl Bot {
         }
     }
 
+    /// Deletes the counts of commands that are too old.
+    async fn prune_tracker(&self, now: i64) {
+        if let Err(error) = self.settings.lock().await.db.prune_tracker(now) {
+            eprintln!("Could not delete old command counts: {error}");
+        }
+    }
+
     /// Starts the hourly deletion job, first run immediately. Start it only
     /// after Ready, when the cache lists every server Music is in.
     pub(crate) fn start_retention(&self, cache: Arc<Cache>) {
@@ -114,8 +121,9 @@ impl Bot {
                 check.tick().await;
                 // Available and unavailable servers: an outage is not a leave.
                 let present = cache.guilds().into_iter().map(|g| g.get()).collect();
-                bot.purge_departed(&present, chrono::Utc::now().timestamp())
-                    .await;
+                let now = chrono::Utc::now().timestamp();
+                bot.purge_departed(&present, now).await;
+                bot.prune_tracker(now).await;
             }
         });
     }

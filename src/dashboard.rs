@@ -1041,6 +1041,7 @@ async fn save(
                 "Settings could not be saved. Previous settings remain active. Try again.",
             )
         })?;
+        crate::usage::record_setup(&store, guild);
         if let Some(session) = sessions.get(&guild) {
             *session.policy.lock().map_err(|_| unavailable())? = policy.clone();
             session

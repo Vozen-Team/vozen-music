@@ -6,6 +6,7 @@ mod player;
 mod player_artwork;
 mod retention;
 mod runtime;
+mod usage;
 
 use serenity::{all::*, async_trait};
 use songbird::{
@@ -309,6 +310,10 @@ impl AudioEventHandler for Advance {
         } else {
             Some((current + 1) % count)
         };
+        if !errored && let Some(r) = self.session.runtime.clone() {
+            // On its own, because asking Discord who is a bot must not delay the next recording.
+            tokio::spawn(async move { r.record_listening_day().await });
+        }
         let failed = {
             let mut call = call.lock().await;
             if !self.session.active.load(Ordering::SeqCst)
@@ -818,6 +823,9 @@ impl EventHandler for Bot {
     }
 
     async fn guild_create(&self, _: Context, guild: Guild, _: Option<bool>) {
+        // First, because record_presence forgets when Music last left.
+        self.record_join(guild.id, guild.joined_at.unix_timestamp())
+            .await;
         self.record_presence(guild.id).await;
     }
 
@@ -882,6 +890,8 @@ impl EventHandler for Bot {
                     .await
                     .is_err()
                 {
+                    self.count_button(&ctx.cache, &button, usage::NOT_ACKNOWLEDGED)
+                        .await;
                     return;
                 }
                 let result: Result<String, Error> = async {
@@ -913,9 +923,11 @@ impl EventHandler for Bot {
                     let name = button.data.custom_id.split(':').nth(2);
                     health::log_failed_control(name.unwrap_or("button"), button.guild_id, error);
                 }
+                let outcome = usage::classify(&result);
                 if let Err(error) = player::finish_button(&ctx.http, &button, result).await {
                     eprintln!("Could not respond to a player control: {error}");
                 }
+                self.count_button(&ctx.cache, &button, outcome).await;
                 return;
             }
             Interaction::Component(button)
@@ -926,6 +938,8 @@ impl EventHandler for Bot {
                     .await
                     .is_err()
                 {
+                    self.count_button(&ctx.cache, &button, usage::NOT_ACKNOWLEDGED)
+                        .await;
                     return;
                 }
                 let result = async {
@@ -952,9 +966,11 @@ impl EventHandler for Bot {
                     let name = button.data.custom_id.split(':').nth(1);
                     health::log_failed_control(name.unwrap_or("button"), button.guild_id, error);
                 }
+                let outcome = usage::classify(&result);
                 if let Err(error) = player::finish_button(&ctx.http, &button, result).await {
                     eprintln!("Could not respond to a player control: {error}");
                 }
+                self.count_button(&ctx.cache, &button, outcome).await;
                 return;
             }
             other => other,
@@ -962,6 +978,7 @@ impl EventHandler for Bot {
         let Interaction::Command(command) = interaction else {
             return;
         };
+        let (guild, name) = (command.guild_id, usage::label(&command.data));
         let response = CreateInteractionResponseMessage::new()
             .ephemeral(true)
             .allowed_mentions(CreateAllowedMentions::new());
@@ -971,12 +988,15 @@ impl EventHandler for Bot {
             .is_err()
         {
             eprintln!("Could not acknowledge an interaction.");
+            self.count(&ctx.cache, guild, "slash", &name, usage::NOT_ACKNOWLEDGED)
+                .await;
             return;
         }
         let result = self.command(&ctx, &command).await;
         if let Err(error) = &result {
             health::log_failed_control(&command.data.name, command.guild_id, error);
         }
+        let outcome = usage::classify(&result);
         let success = result.is_ok();
         let mut content = match result {
             Ok(message) => message,
@@ -1011,6 +1031,7 @@ impl EventHandler for Bot {
         {
             eprintln!("Could not respond to an interaction.");
         }
+        self.count(&ctx.cache, guild, "slash", &name, outcome).await;
     }
 }
 
@@ -1110,10 +1131,11 @@ async fn main() -> Result<(), Error> {
     check_application_identity(application_id, application.id.get())?;
     client.http.set_application_id(application.id);
     if let Some(guild) = guild {
-        guild.set_commands(&client.http, commands).await?;
+        guild.set_commands(&client.http, commands.clone()).await?;
     } else {
-        Command::set_global_commands(&client.http, commands).await?;
+        Command::set_global_commands(&client.http, commands.clone()).await?;
     }
+    bot.record_commands(&commands).await;
     let mut dashboard =
         dashboard::start(bot.clone(), client.cache.clone(), client.http.clone()).await?;
     let (watched, gateway) = (bot.clone(), client.shard_manager.clone());

@@ -24,7 +24,9 @@ This installation does not add Music to existing cloud backup jobs. Those jobs' 
 
 When Music leaves a server (removed, kicked or the server deleted), it records the time in the `departures` table. A Discord outage is not a leave. Servers that removed Music while it was offline are recorded when it next connects, by comparing stored servers with the gateway's server list. If Music rejoins, the record is dropped and nothing is deleted.
 
-An hourly job, first run right after connecting, deletes every server recorded 30 days earlier or more. It deletes the server's rows in `settings`, `ratings`, `privacy`, `track_listening`, `playback` and `station_usage`, removes the server from the imported `skip-settings.json`, and empties the SQLite write-ahead log. `secure_delete` is on, so deleted rows are overwritten. A server that Music's cache still lists is skipped and stays scheduled; a new leave event resets its time. Deletion runs only while Music is running; after downtime it happens on the next start. Backups, if added later, need their own retention.
+An hourly job, first run right after connecting, deletes every server recorded 30 days earlier or more. It deletes the server's rows in `settings`, `ratings`, `privacy`, `track_listening`, `playback`, `station_usage`, `command_server_last` and `command_journey`, removes the server from the imported `skip-settings.json`, and empties the SQLite write-ahead log. `secure_delete` is on, so deleted rows are overwritten. A server that Music's cache still lists is skipped and stays scheduled; a new leave event resets its time. Deletion runs only while Music is running; after downtime it happens on the next start. Backups, if added later, need their own retention.
+
+The same job trims the command counts of every server: `command_daily` (totals per day, without a server) after 400 days and `command_server_last` (the last day a server used a command) after 30 days. `command_tracker` holds the day on which counting started and `command_list` the registered commands; neither holds server data.
 
 ## Plan access candidate
 

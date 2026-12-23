@@ -6,6 +6,9 @@ use std::{
     path::Path,
 };
 
+mod tracker;
+pub use tracker::Run;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RadioMode {
@@ -239,13 +242,15 @@ pub const RETENTION_SECONDS: i64 = 30 * 86_400;
 
 /// Every table that holds data about one server or its members, keyed by its
 /// `guild` column. Deleting a server deletes its rows in all of them.
-const GUILD_TABLES: [&str; 6] = [
+const GUILD_TABLES: [&str; 8] = [
     "settings",
     "ratings",
     "privacy",
     "track_listening",
     "playback",
     "station_usage",
+    "command_server_last",
+    "command_journey",
 ];
 
 /// Every table that holds data about one person, keyed by its `user` column.
@@ -277,7 +282,7 @@ impl Store {
             ),
             params![guild.to_string(), now],
         )?;
-        Ok(())
+        self.record_leave(guild)
     }
 
     /// Music is in this server again, so its data stays.
@@ -316,7 +321,8 @@ impl Store {
 
     /// Deletes everything stored for servers Music left at least
     /// `RETENTION_SECONDS` before `now`: server settings, members' ratings and
-    /// listening time, track totals, playback state and the station counter.
+    /// listening time, track totals, playback state, the station counter and which
+    /// commands it used.
     /// A due server that `still_member` reports keeps its data and its mark
     /// for a later pass. Returns the deleted servers.
     pub fn purge_departed(
@@ -398,6 +404,7 @@ impl Store {
           CREATE TABLE IF NOT EXISTS playback(guild TEXT PRIMARY KEY,body TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS station_usage(guild TEXT PRIMARY KEY,
             day INTEGER NOT NULL, changes INTEGER NOT NULL CHECK(changes BETWEEN 0 AND 6));")?;
+        db.execute_batch(tracker::TABLES)?;
         let imported: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM metadata WHERE key='legacy_imported')",
             [],
@@ -1388,6 +1395,13 @@ mod persistence_tests {
             sleep_until: None,
         };
         store.start_playback(&intent, Some((4, 1))).unwrap();
+        let run = Run {
+            kind: "slash",
+            command: "play",
+            outcome: "ok",
+            reason: "",
+        };
+        store.record_run(Some(guild), &run, LEFT).unwrap();
     }
 
     /// Tables with this column, read from the schema itself.
@@ -1441,15 +1455,15 @@ mod persistence_tests {
         fill(&mut s, 11);
         fill(&mut s, 12);
         let kept = rows_for(&s, 12);
-        assert_eq!(kept, 6);
+        assert_eq!(kept, 8);
         s.mark_departed(11, LEFT).unwrap();
-        assert_eq!(rows_for(&s, 11), 7);
+        assert_eq!(rows_for(&s, 11), 9);
         assert!(
             s.purge_departed(LEFT + RETENTION_SECONDS - 1, |_| false)
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(rows_for(&s, 11), 7);
+        assert_eq!(rows_for(&s, 11), 9);
         assert_eq!(
             s.purge_departed(LEFT + RETENTION_SECONDS, |_| false)
                 .unwrap(),
@@ -1482,7 +1496,7 @@ mod persistence_tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(rows_for(&s, 11), 6);
+        assert_eq!(rows_for(&s, 11), 8);
         let again = LEFT + 86_400;
         s.mark_departed(11, again).unwrap();
         assert!(
@@ -1510,7 +1524,7 @@ mod persistence_tests {
                 .is_empty()
         );
         assert_eq!(s.departure(11).unwrap(), Some(LEFT));
-        assert_eq!(rows_for(&s, 11), 7);
+        assert_eq!(rows_for(&s, 11), 9);
         // Once the cache no longer lists it, the kept mark is acted on.
         assert_eq!(
             s.purge_departed(LEFT + RETENTION_SECONDS + 3_600, |_| false)
