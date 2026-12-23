@@ -192,6 +192,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs media"]
     fn bundled_stations_have_playable_paths_and_instrumental_evidence() {
         let catalog = Catalog::load(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         catalog.require_audio().unwrap();

@@ -1,0 +1,67 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, fix/music-autojoin-notice-20261118]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Tests marked "needs media" are left out: most recordings and covers are not in git.
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install the native libraries of the Dockerfile
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config libopus-dev libssl-dev
+      - run: rustup toolchain install 1.97.1 --profile minimal
+      - run: cargo +1.97.1 test --locked
+
+  translations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - run: node scripts/check-i18n.mjs
+
+  # The binary that a release installs, built like the Dockerfile does. Nothing is deployed from here.
+  release-binary:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/fix/music-autojoin-notice-20261118'
+    needs: [rust, translations]
+    runs-on: ubuntu-latest
+    container: rust:1.97.1-bookworm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install the native libraries of the Dockerfile
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake pkg-config libopus-dev
+      - run: cargo build --release --locked
+      - name: Collect the release files
+        run: |
+          mkdir release-files
+          cp target/release/vozen-music catalog.json scripts/release-expansion.py release-files/
+          cd release-files
+          sha256sum vozen-music catalog.json release-expansion.py | tee SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: vozen-music-${{ github.sha }}
+          path: release-files/
+          retention-days: 14
+          if-no-files-found: error

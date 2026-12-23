@@ -24,7 +24,7 @@ Station names and track credits come from the operator-controlled catalog. Keep 
 | `/stop` | Stop playback and leave the voice channel. |
 | `/skip-settings` | View or change this server's skip policy; requires Manage Server. |
 
-Tracks are selected using the current listeners' ratings, with dislikes excluded and no immediate repeat when an alternative is available. My Station selects four favorite picks per discovery pick, with equal weight per person. A failed track is skipped automatically. If a whole station cycle fails consecutively, playback stops and attempts to post a notice in the command's text channel. Controls require membership in the bot's voice channel. Before the initial connection, the member must join a voice channel. Only standard voice channels are supported, not Stage channels.
+Tracks are selected using the current listeners' ratings, with dislikes excluded. The draw is random, but recordings played recently in the session wait until about 70% of the recordings available for that pick have had their turn (at most the last 100 recordings), so a small station still repeats sooner than a large one. My Station selects four favorite picks per discovery pick. Each person starts with equal weight, but favorites that played recently wait their turn too, so somebody with few favorites hears them less often than somebody with many. A failed track is skipped automatically. If a whole station cycle fails consecutively, playback stops and attempts to post a notice in the command's text channel. Controls require membership in the bot's voice channel. Before the initial connection, the member must join a voice channel. Only standard voice channels are supported, not Stage channels.
 
 Command replies are private. `/play` and `/station` also post a shared station player with the current recording and a Skip button. The player updates on track changes and shows vote progress; old controls are rejected. `/nowplaying` includes a private copy of the current button. Playback errors are posted in the command's text channel with mentions disabled. Production registers global commands and supports installed servers; the optional `DISCORD_GUILD_ID` restricts a development instance to one server.
 
@@ -36,7 +36,7 @@ The player image combines the original artwork with centered title/artist text o
 
 The shared player has no licensing footer. Recording sources and CC0 information remain available through the private `/nowplaying` response and **Stations → collection → Credits & licences** in the dashboard. Source evidence and bundled font licences remain in the release; only their placement in the shared player changed.
 
-Loop repeats the current recording continuously from its beginning after each normal ending until clicked again. Manual Previous/Next keeps repeat enabled for the newly selected recording. Present listeners' dislikes still exclude recordings, and decode failures follow the normal bounded error handling instead of forcing a broken recording to repeat. History and repeat are session state: starting a new playback session or restarting Music resets them.
+Loop repeats the current recording continuously from its beginning after each normal ending until clicked again. Manual Previous/Next keeps repeat enabled for the newly selected recording. Present listeners' dislikes still exclude recordings, and decode failures follow the normal bounded error handling instead of forcing a broken recording to repeat. History and repeat are session state: starting a new playback session or restarting Music resets them. A running sleep timer is kept when somebody changes the station.
 
 ## Skip buttons and votes
 
@@ -74,7 +74,7 @@ Policies are saved transactionally per server in `data/skip-settings.sqlite3`. T
 | `cinematic` | Vozen Cinematic | 25 |
 | `rock` | Vozen Rock | 25 |
 
-Use `/station station:jazz`, for example. The catalog is not limited to lofi; station placement is editorial curation and some tracks blend styles. Rock includes metal and synthetic game-rock arrangements. Some recordings are short loops or cues. Total active playback is approximately 585 minutes across all ten stations; individual stations contain approximately 43–74 minutes before repetition. The [full catalog](CATALOG.md) lists every recording, artist, source, duration, and type of instrumental evidence.
+Use `/station station:jazz`, for example. The catalog is not limited to lofi; station placement is editorial curation and some tracks blend styles. Rock includes metal and synthetic game-rock arrangements. Some recordings are short loops or cues. Total active playback is approximately 770 minutes across all 16 stations: about 43–74 minutes in each of the ten original stations and 14–54 minutes in each of the six newer ones. That is the length of a station, not the time before a repeat, because the next recording is drawn at random among those that have not played recently. The [full catalog](CATALOG.md) lists every recording, artist, source, duration, and type of instrumental evidence.
 
 Sources, hashes, durations, transformations, and instrumental evidence are recorded in [licenses/README.md](licenses/README.md) and [catalog-sources.json](licenses/catalog-sources.json). The approved recordings are included in the repository; other local audio files are ignored. The bot refuses to start if a station is empty or a track lacks explicit instrumental approval and evidence. Only the operator edits the catalog. This validates the operator's declaration, not the contents of an audio waveform.
 
@@ -88,9 +88,9 @@ Objective review on 2026-10-27 replaced seven recordings below 44.1 kHz and one 
 
 [audio-quality.json](licenses/audio-quality.json) binds full-file EBU R128 measurements to each file's SHA256. The catalog's optional `gain_db` defaults to zero for older operator catalogs and is validated between -30 and +20 dB. Playback applies that gain before starting the track. Gains target approximately -18 LUFS, limited by a projected -2 dBFS true peak and a +20 dB boost cap. Projected levels are arithmetic estimates; Discord output has not been independently measured. The audio is not dynamically compressed at runtime.
 
-Failed tracks advance once through a single End callback, which also receives Songbird's error state. Generation checks ignore stale callbacks, and callbacks are attached before playback starts. One complete cycle of consecutive failures stops the station rather than spinning indefinitely; a completed healthy track resets the failure count. Playback intent is persisted. Restart recovery revalidates channels and presence, restarting the saved recording from its beginning with at most three attempts. There is no guarantee of continuity through network or Discord outages. PC availability, network loss, Discord outages, and resource contention can still interrupt playback.
+Failed tracks advance once through a single End callback, which also receives Songbird's error state. Generation checks ignore stale callbacks, and callbacks are attached before playback starts. One complete cycle of consecutive failures stops the station rather than spinning indefinitely; a completed healthy track resets the failure count. Playback intent is persisted. Restart recovery revalidates channels and presence, restarting the saved recording from its beginning with at most three attempts. It waits up to one minute for servers that Discord has not sent yet. A Session channel that nobody is in ends its saved playback, and every server that does not resume leaves one log line with the reason. A voice connection that stays lost for 15 seconds is left and joined again, also from the beginning of the recording. Session and Auto-join make three attempts, after 5, 20 and 60 seconds, and then stop. 24/7 keeps trying, with waits that grow from 2 seconds to 5 minutes. There is no guarantee of continuity through network or Discord outages. PC availability, network loss, Discord outages, and resource contention can still interrupt playback.
 
-The codec integration test decodes every active recording using the same Symphonia version as Songbird and compares decoded duration to the source register. Run `cargo test --release --test audio_decode --locked` for the optimized full-catalog check. This is an offline codec test, not a Discord voice or long-running reliability test.
+The codec integration test decodes every active recording using the same Symphonia version as Songbird and compares decoded duration to the source register. Run `cargo test --release --test audio_decode --locked -- --ignored` for the optimized full-catalog check. This is an offline codec test, not a Discord voice or long-running reliability test.
 
 Place audio in `media/` and register tracks in `catalog.json`. Example schema, **not a real track or proof of a license**:
 
@@ -124,13 +124,15 @@ cargo run --locked -- --check
 
 `--check` does not read tokens or contact Discord. It fails if a station is empty or a referenced file is missing. It does not decode audio; actual playback needs a separate test.
 
+Git holds only part of `media/` and `covers/`, so tests that load the whole catalog are marked as ignored. With every file in place, run them too: `cargo test --all-targets --locked -- --include-ignored`. GitHub runs the other tests and the translation check on each pull request.
+
 Set `DISCORD_TOKEN` for the **dedicated Music application**, its `DISCORD_APPLICATION_ID`, and optionally a development `DISCORD_GUILD_ID` in the process environment. Before registering commands, the bot checks that the token belongs to the configured application. `.env.example` documents the fields; native `cargo run` does not load `.env` automatically. Do not reuse TTS/Helper tokens or commit secrets. Do not start the local gateway while the VPS instance is running.
 
 ```powershell
 cargo run --locked
 ```
 
-This connects to Discord and **replaces this application's commands in the configured development server**, or its global commands when `DISCORD_GUILD_ID` is absent/empty. Invite Music using the `bot` and `applications.commands` scopes, with View Channel, Connect, and Speak permissions in the voice channel. Error notices also require View Channel and Send Messages in the text channel. Administrator is not required.
+This connects to Discord and **replaces this application's commands in the configured development server**, or its global commands when `DISCORD_GUILD_ID` is absent/empty. Invite Music using the `bot` and `applications.commands` scopes, with View Channel, Connect, Speak, Send Messages, Embed Links and Attach Files permissions in the voice channel. Without Attach Files the shared player still works, with the title and artist as text instead of the cover. Error notices also require View Channel and Send Messages in the text channel. Administrator is not required.
 
 ## Docker development setup
 
@@ -153,9 +155,9 @@ To stop only this project:
 docker compose down
 ```
 
-The installation link with the four permissions listed above is:
+The installation link with the six permissions listed above is:
 
-[Install Vozen Music](https://discord.com/oauth2/authorize?client_id=1564573935234973817&scope=bot%20applications.commands&permissions=3165184&integration_type=0)
+[Install Vozen Music](https://discord.com/oauth2/authorize?client_id=1564573935234973817&scope=bot%20applications.commands&permissions=3197952&integration_type=0)
 
 The owner chooses the development server and authorizes the installation. The configured `DISCORD_GUILD_ID` must match that server.
 
@@ -185,11 +187,13 @@ to the project code; it does not replace those recording licenses.
 
 The expanded implementation adds `/volume`, `/sleep`, `/like`, `/dislike`, `/library`, `/panel`, `/radio-mode`, `/settings`, `/profile`, `/leaderboard`, `/privacy`, `/help`, `/support`, `/invite` and `/feedback`. All features are free and English-only. The original eight commands remain supported.
 
-The dashboard has Overview, Settings, Stations and Bot Profile. Settings groups Playback, Access & Channels and Community on one page. Overview links directly to each settings section and the server's bot profile. The dashboard reuses the ecosystem account bridge. Playback settings include default volume/station, Session/24-7/Auto-join, DJ roles, player lock, channel rules, announcements and optional tips. Session leaves as soon as the last human leaves; bots do not count. Auto-join needs a fixed voice channel and a text channel. Explicit stop/sleep expiry prevents automatic restart until a new human entry or explicit play.
+The dashboard has Overview, Settings, Stations and Bot Profile. Settings groups Playback, Access & Channels and Community on one page. Overview links directly to each settings section and the server's bot profile. The dashboard reuses the ecosystem account bridge. Playback settings include default volume/station, Session/24-7/Auto-join, DJ roles, player lock, channel rules, announcements and optional tips. Session leaves as soon as the last human leaves; bots do not count. Auto-join needs a fixed voice channel and a text channel. Explicit stop/sleep expiry prevents automatic restart until someone enters the Auto-join channel or uses `/play`. When a moderator disconnects Music from voice, Session and Auto-join stop in the same way, and 24/7 returns after one minute.
 
 Stations presents the ten existing collections as album covers, with a separate My Station cover and explanation of its dynamic tracklist. Opening a collection lists its original recordings, artists, individual artwork and measured duration. Sources and licences are collected in a collapsed section after the tracklist. Hovering a row or focusing its number reveals Play; touch screens always show it. Previews play one track at a time in the browser, with pause/resume on the same button, and stop when leaving the page. They do not change Discord playback or contribute to listening statistics. Audio is streamed from catalog-listed recordings through a session-protected endpoint with byte-range support; nothing downloads before Play. Album links preserve the selected server and support direct loading and browser navigation. Eleven versioned 640px WebP covers live in `web/albums/`; their design prompts are in `assets/album-art-prompts.json`. Track durations in `web/track-durations.json` were matched to the SHA-256 measurements in `licenses/audio-quality.json` and verified against all 250 audio files. Original per-track artwork is unchanged; bounded background jobs create cached 128px WebP thumbnails, and only catalog-listed images can be requested.
 
-Ratings and libraries belong to a person within one server. My Station is a virtual selection across the approved catalog, not an additional audio collection. Time-in-call statistics require server enablement and personal opt-in; visible rankings additionally require personal visibility. Collection excludes bots, paused playback and deafened time. No raw voice-event history, messages or audio is stored. Statistics and favorites have separate deletion actions.
+Ratings and libraries belong to a person within one server. My Station is a virtual selection across the approved catalog, not an additional audio collection. Time-in-call statistics require server enablement and personal opt-in; visible rankings additionally require personal visibility. The dashboard ranking asks Discord for the members' display names, uses them again from memory for at most ten minutes and never writes them to storage. Collection excludes bots, paused playback and deafened time. No raw voice-event history, messages or audio is stored. Statistics and favorites have separate deletion actions.
+
+Music counts how often each command and player button is used and how it ended, as totals per day that name no server and no person, for 400 days. For each server it keeps the last day each command was used, for 30 days, and one row with the days of joining, first command, setup, first use, use a week later, last command and leaving, until 30 days after Music leaves. These counts never hold a user ID, a typed option, a channel, a recording or an error text. `/privacy` counts only in the totals. The owner's private panel is the only place that shows them.
 
 Per-server nickname, avatar and banner updates go to Discord, never the global application profile. The description is read-only; applying or restoring the profile preserves it. Uploads accept static PNG/JPEG/WebP up to 2 MB and 4096 px, are decoded and re-encoded, and never fetch user-supplied URLs.
 

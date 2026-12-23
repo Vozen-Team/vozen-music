@@ -67,7 +67,10 @@ $("langBtn").addEventListener("click", () => {
   closeNavigation();
   $("langMenu").classList.toggle("is-open", open);
   $("langBtn").setAttribute("aria-expanded", String(open));
-  if (open) $("langPanel").querySelector("a")?.focus();
+  if (open) {
+    const panel = $("langPanel");
+    (panel.querySelector('a[aria-selected="true"]') || panel.querySelector("a"))?.focus();
+  }
 });
 $("langPanel").addEventListener("keydown", (event) => {
   const options = [...$("langPanel").querySelectorAll("a")];

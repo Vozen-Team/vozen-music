@@ -158,6 +158,7 @@ impl Bot {
                 eprintln!("Could not save skip settings: {error}");
                 "Could not save skip settings. Check the bot's data storage."
             })?;
+            usage::record_setup(&store, guild);
             policy
         };
         let session = {
@@ -418,7 +419,7 @@ impl Bot {
                 if progress.added {
                     "Vote recorded."
                 } else {
-                    "You already voted for this track."
+                    usage::ALREADY_VOTED
                 },
                 progress.votes,
                 progress.required

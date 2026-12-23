@@ -6,6 +6,9 @@ use std::{
     path::Path,
 };
 
+mod tracker;
+pub use tracker::Run;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RadioMode {
@@ -83,6 +86,24 @@ impl ServerSettings {
             || self.announcement_channel != saved.announcement_channel
     }
 
+    /// Every shared control is as saved or, for a restriction, back to its
+    /// default. A server whose Premium ended may still take these off.
+    pub fn only_removes_restrictions(&self, saved: &Self) -> bool {
+        let open = ChannelRule::default();
+        self.volume == saved.volume
+            && self.default_station == saved.default_station
+            && self.announcements == saved.announcements
+            && self.announcement_channel == saved.announcement_channel
+            && (self.voice_channel.is_none() || self.voice_channel == saved.voice_channel)
+            && (self.voice_rules == open || self.voice_rules == saved.voice_rules)
+            && (self.text_rules == open || self.text_rules == saved.text_rules)
+            && (!self.djs_only || saved.djs_only)
+            && (!self.player_locked || saved.player_locked)
+            // Without DJs, a lock that stays on would let only managers through.
+            && (self.dj_roles == saved.dj_roles
+                || (self.dj_roles.is_empty() && !self.djs_only && !self.player_locked))
+    }
+
     /// Drops roles and channels that no longer exist in Discord, and replaces a
     /// default station that left the catalog. Auto-join falls back to Session
     /// when one of its channels was removed; the flag reports that fallback.
@@ -150,14 +171,21 @@ impl ServerSettings {
         }
         Ok(())
     }
-    pub fn validate(&self, guild: u64) -> Result<(), Error> {
+    /// The dashboard shows these messages as they are, so each one names its
+    /// own problem and has a translation in `web/dashboard-i18n.js`.
+    pub fn validate(&self, guild: u64) -> Result<(), &'static str> {
+        if self.dj_roles.len() > 50 {
+            return Err("Choose at most 50 DJ roles.");
+        }
+        if self.skip.moderator_roles.len() > 50 {
+            return Err("Choose at most 50 moderator roles.");
+        }
+        if self.voice_rules.channels.len() > 100 || self.text_rules.channels.len() > 100 {
+            return Err("Choose at most 100 channels in each list.");
+        }
         if guild == 0
             || self.volume > 100
             || self.default_station.is_empty()
-            || self.dj_roles.len() > 50
-            || self.skip.moderator_roles.len() > 50
-            || self.voice_rules.channels.len() > 100
-            || self.text_rules.channels.len() > 100
             || self.dj_roles.contains(&0)
             || self.dj_roles.contains(&guild)
             || self.skip.moderator_roles.contains(&0)
@@ -167,22 +195,22 @@ impl ServerSettings {
             || self.voice_channel == Some(0)
             || self.announcement_channel == Some(0)
         {
-            return Err("Invalid server settings.".into());
+            return Err("Invalid server settings.");
         }
         if self.radio_mode == RadioMode::AutoJoin && self.voice_channel.is_none() {
-            return Err("Choose a voice channel for Auto-join.".into());
+            return Err("Choose a voice channel for Auto-join.");
         }
         if self
             .voice_channel
             .is_some_and(|id| !self.voice_rules.permits(id))
         {
-            return Err("The selected voice channel is blocked by your rules.".into());
+            return Err("The selected voice channel is blocked by your rules.");
         }
         if self
             .announcement_channel
             .is_some_and(|id| !self.text_rules.permits(id))
         {
-            return Err("The announcement channel is blocked by your rules.".into());
+            return Err("The announcement channel is blocked by your rules.");
         }
         Ok(())
     }
@@ -214,14 +242,19 @@ pub const RETENTION_SECONDS: i64 = 30 * 86_400;
 
 /// Every table that holds data about one server or its members, keyed by its
 /// `guild` column. Deleting a server deletes its rows in all of them.
-const GUILD_TABLES: [&str; 6] = [
+const GUILD_TABLES: [&str; 8] = [
     "settings",
     "ratings",
     "privacy",
     "track_listening",
     "playback",
     "station_usage",
+    "command_server_last",
+    "command_journey",
 ];
+
+/// Every table that holds data about one person, keyed by its `user` column.
+const MEMBER_TABLES: [&str; 2] = ["ratings", "privacy"];
 
 pub struct Store {
     db: Connection,
@@ -249,7 +282,7 @@ impl Store {
             ),
             params![guild.to_string(), now],
         )?;
-        Ok(())
+        self.record_leave(guild)
     }
 
     /// Music is in this server again, so its data stays.
@@ -288,7 +321,8 @@ impl Store {
 
     /// Deletes everything stored for servers Music left at least
     /// `RETENTION_SECONDS` before `now`: server settings, members' ratings and
-    /// listening time, track totals, playback state and the station counter.
+    /// listening time, track totals, playback state, the station counter and which
+    /// commands it used.
     /// A due server that `still_member` reports keeps its data and its mark
     /// for a later pass. Returns the deleted servers.
     pub fn purge_departed(
@@ -370,6 +404,7 @@ impl Store {
           CREATE TABLE IF NOT EXISTS playback(guild TEXT PRIMARY KEY,body TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS station_usage(guild TEXT PRIMARY KEY,
             day INTEGER NOT NULL, changes INTEGER NOT NULL CHECK(changes BETWEEN 0 AND 6));")?;
+        db.execute_batch(tracker::TABLES)?;
         let imported: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM metadata WHERE key='legacy_imported')",
             [],
@@ -562,8 +597,31 @@ impl Store {
             .optional()?
             .unwrap_or_default())
     }
+    /// Erasing deletes the whole row, so nothing about the person stays; a
+    /// missing row means tracking is off.
     pub fn set_privacy(&self, g: u64, u: u64, p: Privacy, erase: bool) -> Result<(), Error> {
-        self.db.execute("INSERT INTO privacy(guild,user,enabled,visible) VALUES(?1,?2,?3,?4) ON CONFLICT(guild,user) DO UPDATE SET enabled=excluded.enabled,visible=excluded.visible,seconds=CASE WHEN ?5 THEN 0 ELSE privacy.seconds END",params![g.to_string(),u.to_string(),p.enabled,p.visible,erase])?;
+        if erase {
+            self.db.execute(
+                "DELETE FROM privacy WHERE guild=?1 AND user=?2",
+                params![g.to_string(), u.to_string()],
+            )?;
+            return Ok(());
+        }
+        self.db.execute("INSERT INTO privacy(guild,user,enabled,visible) VALUES(?1,?2,?3,?4) ON CONFLICT(guild,user) DO UPDATE SET enabled=excluded.enabled,visible=excluded.visible",params![g.to_string(),u.to_string(),p.enabled,p.visible])?;
+        Ok(())
+    }
+
+    /// Deletes everything stored about this person in every server, including
+    /// servers they left. Track totals stay: they do not say who listened.
+    pub fn delete_member_data(&mut self, user: u64) -> Result<(), Error> {
+        let tx = self.db.transaction()?;
+        for table in MEMBER_TABLES {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE user=?1"),
+                [user.to_string()],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn record_listening(
@@ -639,6 +697,17 @@ impl Store {
             params![guild.to_string(), deadline],
         )? != 0)
     }
+    pub fn playback(&self, guild: u64) -> Result<Option<PlaybackIntent>, Error> {
+        let body: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM playback WHERE guild=?1",
+                [guild.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
     pub fn intents(&self) -> Result<Vec<PlaybackIntent>, Error> {
         let mut s = self.db.prepare("SELECT body FROM playback")?;
         let rows = s
@@ -699,6 +768,27 @@ pub fn candidates(
                 },
             )
         })
+        .collect()
+}
+
+/// Holds back the last recordings that played, `recent` being newest first, until
+/// about 70% of the pool has had its turn. At least one recording always stays.
+pub fn without_recent(pool: Vec<(String, f64)>, recent: &[String]) -> Vec<(String, f64)> {
+    let limit = pool.len().saturating_sub(1).min(pool.len() * 7 / 10);
+    let mut held = BTreeSet::new();
+    for id in recent {
+        if held.len() == limit {
+            break;
+        }
+        if pool.iter().any(|(track, _)| track == id) {
+            held.insert(id.as_str());
+        }
+    }
+    if pool.iter().all(|(id, _)| held.contains(id.as_str())) {
+        return pool;
+    }
+    pool.into_iter()
+        .filter(|(id, _)| !held.contains(id.as_str()))
         .collect()
 }
 
@@ -855,6 +945,54 @@ mod tests {
         assert!(!s.permits_control(false, &[]));
         assert!(s.permits_control(true, &[]));
     }
+
+    #[test]
+    fn each_refused_setting_names_its_own_problem() {
+        let refusal = |edit: fn(&mut ServerSettings)| {
+            let mut settings = ServerSettings::default();
+            edit(&mut settings);
+            settings.validate(1).unwrap_err()
+        };
+        assert_eq!(refusal(|s| s.volume = 101), "Invalid server settings.");
+        assert_eq!(
+            refusal(|s| s.dj_roles = (2..53).collect()),
+            "Choose at most 50 DJ roles."
+        );
+        assert_eq!(
+            refusal(|s| s.skip.moderator_roles = (2..53).collect()),
+            "Choose at most 50 moderator roles."
+        );
+        assert_eq!(
+            refusal(|s| s.voice_rules.channels = (2..103).collect()),
+            "Choose at most 100 channels in each list."
+        );
+        assert_eq!(
+            refusal(|s| s.text_rules.channels = (2..103).collect()),
+            "Choose at most 100 channels in each list."
+        );
+        assert_eq!(
+            refusal(|s| s.radio_mode = RadioMode::AutoJoin),
+            "Choose a voice channel for Auto-join."
+        );
+        assert_eq!(
+            refusal(|s| {
+                s.voice_channel = Some(4);
+                s.voice_rules.channels.insert(4);
+            }),
+            "The selected voice channel is blocked by your rules."
+        );
+        assert_eq!(
+            refusal(|s| {
+                s.announcement_channel = Some(5);
+                s.text_rules.channels.insert(5);
+            }),
+            "The announcement channel is blocked by your rules."
+        );
+        let mut limits = ServerSettings::default();
+        limits.dj_roles = (2..52).collect();
+        limits.text_rules.channels = (2..102).collect();
+        assert_eq!(limits.validate(1), Ok(()));
+    }
 }
 
 pub mod id_set {
@@ -965,6 +1103,72 @@ mod persistence_tests {
     }
 
     #[test]
+    fn free_managers_may_only_remove_premium_restrictions() {
+        let saved = ServerSettings {
+            volume: 60,
+            radio_mode: RadioMode::AutoJoin,
+            voice_channel: Some(4),
+            voice_rules: ChannelRule {
+                allow: true,
+                channels: [4, 6].into(),
+            },
+            text_rules: ChannelRule {
+                allow: false,
+                channels: [7].into(),
+            },
+            dj_roles: [2, 3].into(),
+            djs_only: true,
+            player_locked: true,
+            announcement_channel: Some(5),
+            ..ServerSettings::default()
+        };
+        let allowed = |edit: fn(&mut ServerSettings)| {
+            let mut settings = saved.clone();
+            edit(&mut settings);
+            settings.only_removes_restrictions(&saved)
+        };
+        assert!(allowed(|_| {}));
+        assert!(allowed(|s| s.tips = true));
+        assert!(allowed(|s| {
+            s.voice_channel = None;
+            s.radio_mode = RadioMode::Session;
+        }));
+        assert!(allowed(|s| s.voice_rules = ChannelRule::default()));
+        assert!(allowed(|s| s.text_rules = ChannelRule::default()));
+        assert!(allowed(|s| s.djs_only = false));
+        assert!(allowed(|s| s.player_locked = false));
+        assert!(allowed(|s| {
+            s.djs_only = false;
+            s.player_locked = false;
+            s.dj_roles.clear();
+        }));
+
+        assert!(!allowed(|s| s.voice_channel = Some(6)));
+        assert!(!allowed(|s| s.voice_rules.allow = false));
+        assert!(!allowed(|s| {
+            s.voice_rules.channels.insert(8);
+        }));
+        // An allowlist without channels blocks every channel.
+        assert!(!allowed(|s| s.voice_rules.channels.clear()));
+        assert!(!allowed(|s| {
+            s.dj_roles.remove(&2);
+        }));
+        assert!(!allowed(|s| s.dj_roles.clear()));
+        assert!(!allowed(|s| {
+            s.djs_only = false;
+            s.dj_roles.clear();
+        }));
+        assert!(!allowed(|s| s.volume = 100));
+        assert!(!allowed(|s| s.default_station = "rain".into()));
+        assert!(!allowed(|s| s.announcements = false));
+        assert!(!allowed(|s| s.announcement_channel = None));
+
+        let mut locked = ServerSettings::default();
+        locked.player_locked = true;
+        assert!(!locked.only_removes_restrictions(&ServerSettings::default()));
+    }
+
+    #[test]
     fn imports_once_and_preserves_original_and_rejects_failed_writes() {
         let root = std::env::temp_dir().join(format!("music-import-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1042,6 +1246,38 @@ mod persistence_tests {
         );
     }
     #[test]
+    fn recent_recordings_wait_until_most_of_the_pool_has_played() {
+        let ids: Vec<String> = (0..25).map(|n| format!("t{n}")).collect();
+        // t0 is playing, t1 played before it, and so on.
+        let left = |count: usize| {
+            let pool = candidates(&ids[..count], &BTreeMap::new(), None, false, 0);
+            without_recent(pool, &ids)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(left(25), ids[17..]);
+        assert_eq!(left(6), ids[4..6]);
+        assert_eq!(left(2), ids[1..2]);
+        assert_eq!(left(1), ids[..1]);
+        assert!(left(0).is_empty());
+
+        // Only recordings in the pool count, each one once, and weights are kept.
+        let ratings = BTreeMap::from([(
+            1,
+            ["t3", "t8", "t20"]
+                .map(|id| (id.to_owned(), 1))
+                .into_iter()
+                .collect(),
+        )]);
+        let favorites = candidates(&ids, &ratings, Some("t0"), true, 0);
+        let recent = ["t0", "t8", "t1", "t8", "t3", "t20"].map(String::from);
+        assert_eq!(
+            without_recent(favorites, &recent),
+            vec![("t20".into(), 1.0 / 3.0)]
+        );
+    }
+    #[test]
     fn ratings_and_counts_are_scoped_and_deletion_is_separate() {
         let mut s =
             Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
@@ -1069,6 +1305,72 @@ mod persistence_tests {
         assert_eq!(s.privacy(1, 2).unwrap().1, 0);
     }
 
+    /// Rows about `user` in every table that has a `user` column.
+    fn rows_about(store: &Store, user: u64) -> i64 {
+        MEMBER_TABLES
+            .iter()
+            .map(|table| {
+                store
+                    .db
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE user=?1"),
+                        [user.to_string()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn erased_time_leaves_no_row_and_tracking_stays_off() {
+        let mut s =
+            Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
+        fill(&mut s, 11);
+        s.clear_ratings(11, 2).unwrap();
+        assert_eq!(rows_about(&s, 2), 1);
+        s.set_privacy(11, 2, Privacy::default(), true).unwrap();
+        assert_eq!(rows_about(&s, 2), 0);
+        s.record_listening(11, "a", &BTreeSet::from([2]), 30)
+            .unwrap();
+        assert_eq!(rows_about(&s, 2), 0);
+        let (privacy, seconds) = s.privacy(11, 2).unwrap();
+        assert!(!privacy.enabled && !privacy.visible);
+        assert_eq!(seconds, 0);
+    }
+
+    #[test]
+    fn a_person_is_deleted_in_every_server_and_others_are_kept() {
+        let mut s =
+            Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
+        fill(&mut s, 11);
+        fill(&mut s, 12);
+        s.rate(11, 3, "a", -1).unwrap();
+        s.set_privacy(
+            11,
+            3,
+            Privacy {
+                enabled: true,
+                visible: false,
+            },
+            false,
+        )
+        .unwrap();
+        s.delete_member_data(2).unwrap();
+        assert_eq!(rows_about(&s, 2), 0);
+        assert_eq!(rows_about(&s, 3), 2);
+        assert_eq!(s.top_track(11).unwrap(), Some(("a".into(), 30, 30)));
+        assert_eq!(s.settings(12).unwrap().volume, 50);
+    }
+
+    #[test]
+    fn personal_deletion_covers_every_table_with_a_user_column() {
+        let store =
+            Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
+        let expected: BTreeSet<String> = MEMBER_TABLES.iter().map(|t| t.to_string()).collect();
+        assert_eq!(tables_with(&store, "user"), expected);
+    }
+
     /// Writes a row for `guild` in every per-server table.
     fn fill(store: &mut Store, guild: u64) {
         let mut settings = store.settings(guild).unwrap();
@@ -1093,19 +1395,26 @@ mod persistence_tests {
             sleep_until: None,
         };
         store.start_playback(&intent, Some((4, 1))).unwrap();
+        let run = Run {
+            kind: "slash",
+            command: "play",
+            outcome: "ok",
+            reason: "",
+        };
+        store.record_run(Some(guild), &run, LEFT).unwrap();
     }
 
-    /// Tables with a `guild` column, read from the schema itself.
-    fn tables_with_guild(store: &Store) -> BTreeSet<String> {
+    /// Tables with this column, read from the schema itself.
+    fn tables_with(store: &Store, column: &str) -> BTreeSet<String> {
         let mut statement = store
             .db
             .prepare(
                 "SELECT m.name FROM sqlite_master AS m, pragma_table_info(m.name) AS c
-                 WHERE m.type='table' AND c.name='guild'",
+                 WHERE m.type='table' AND c.name=?1",
             )
             .unwrap();
         statement
-            .query_map([], |row| row.get(0))
+            .query_map([column], |row| row.get(0))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
@@ -1113,7 +1422,7 @@ mod persistence_tests {
 
     /// Rows about `guild` in every table that has a `guild` column.
     fn rows_for(store: &Store, guild: u64) -> i64 {
-        tables_with_guild(store)
+        tables_with(store, "guild")
             .iter()
             .map(|table| {
                 store
@@ -1136,7 +1445,7 @@ mod persistence_tests {
             Store::open(Path::new(":memory:"), Path::new("nonexistent-import.json")).unwrap();
         let mut expected: BTreeSet<String> = GUILD_TABLES.iter().map(|t| t.to_string()).collect();
         expected.insert("departures".into());
-        assert_eq!(tables_with_guild(&store), expected);
+        assert_eq!(tables_with(&store, "guild"), expected);
     }
 
     #[test]
@@ -1146,15 +1455,15 @@ mod persistence_tests {
         fill(&mut s, 11);
         fill(&mut s, 12);
         let kept = rows_for(&s, 12);
-        assert_eq!(kept, 6);
+        assert_eq!(kept, 8);
         s.mark_departed(11, LEFT).unwrap();
-        assert_eq!(rows_for(&s, 11), 7);
+        assert_eq!(rows_for(&s, 11), 9);
         assert!(
             s.purge_departed(LEFT + RETENTION_SECONDS - 1, |_| false)
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(rows_for(&s, 11), 7);
+        assert_eq!(rows_for(&s, 11), 9);
         assert_eq!(
             s.purge_departed(LEFT + RETENTION_SECONDS, |_| false)
                 .unwrap(),
@@ -1187,7 +1496,7 @@ mod persistence_tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(rows_for(&s, 11), 6);
+        assert_eq!(rows_for(&s, 11), 8);
         let again = LEFT + 86_400;
         s.mark_departed(11, again).unwrap();
         assert!(
@@ -1215,7 +1524,7 @@ mod persistence_tests {
                 .is_empty()
         );
         assert_eq!(s.departure(11).unwrap(), Some(LEFT));
-        assert_eq!(rows_for(&s, 11), 7);
+        assert_eq!(rows_for(&s, 11), 9);
         // Once the cache no longer lists it, the kept mark is acted on.
         assert_eq!(
             s.purge_departed(LEFT + RETENTION_SECONDS + 3_600, |_| false)

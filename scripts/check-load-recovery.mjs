@@ -34,7 +34,7 @@ try{
   });
   await page.goto(base+'/music/dashboard?server=1&page=playback');
   await page.getByLabel('Default and current volume',{exact:true}).fill('41');await page.locator('#music-save').click();
-  await page.getByText('The server could not respond. Try again.',{exact:true}).waitFor();
+  await page.locator('#notice',{hasText:'The server could not respond. Try again.'}).waitFor();
   assert.equal(writes,1,'Writes must never be replayed automatically');
   assert.equal(await page.getByLabel('Default and current volume',{exact:true}).inputValue(),'41');
   assert.equal(await page.getByText('Settings saved for this server.',{exact:true}).isVisible(),false);await page.close();
@@ -46,5 +46,22 @@ try{
   await page.goto(base+'/music/dashboard');await page.waitForURL('https://vozen.org/account/?music=1');
   assert.equal(calls,1,'Expired sessions must not be retried');await page.close();
  }
- console.log('Music load recovery: transient HTTP/network failures, bounded retries, manual recovery, no false logout, writes not replayed and expired sessions passed.');
+ // Signing in again returns to the server page where the session ended, once.
+ for(const [ended,expected] of [
+  ['/music/1?page=settings&section=access','/music/1?page=settings&section=access'],
+  ['/music/2?page=stations','/music'],
+ ]){
+  const page=await browser.newPage();let signedIn=false;
+  await page.route('**/music/api/me',route=>signedIn?route.continue():route.fulfill({status:401,json:{error:'Session expired'}}));
+  await page.route('https://vozen.org/account/**',route=>route.fulfill({contentType:'text/html',body:'Account sign in'}));
+  await page.goto(base+ended);await page.waitForURL('https://vozen.org/account/?music=1');
+  signedIn=true;await page.goto(base+'/music/dashboard');
+  await page.locator(expected==='/music'?'#server-picker':'#editor').waitFor({state:'visible'});
+  assert.equal(page.url(),base+expected);
+  if(expected==='/music')assert.match(await page.locator('#notice').textContent(),/^The server you opened isn’t in this list\./);
+  else assert.equal(await page.locator('#settings-access').isVisible(),true,'The settings section opens again');
+  await page.goto(base+'/music/dashboard');await page.locator('#server-picker').waitFor({state:'visible'});
+  assert.equal(await page.locator('#notice').isVisible(),false,'The saved page is used once');await page.close();
+ }
+ console.log('Music load recovery: transient HTTP/network failures, bounded retries, manual recovery, no false logout, writes not replayed, expired sessions and the return after signing in passed.');
 }finally{await browser.close();}

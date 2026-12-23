@@ -45,6 +45,7 @@ pub struct Entitlements {
     votes: Option<(reqwest::Client, String)>,
 }
 
+pub const PLAN_UNAVAILABLE: &str = "Music plan access could not be checked. Try again.";
 pub const VOTE_REQUIRED: &str = "Vote for Vozen Music on Top.gg before enabling this radio mode.";
 pub const VOTE_UNAVAILABLE: &str = "Music vote access could not be checked. Try again.";
 
@@ -247,10 +248,48 @@ impl crate::Bot {
             None => Ok(Access::Unrestricted),
             Some(client) => client.resolve(subject, guild).await.map_err(|error| {
                 log_lookup_failure("plan", &error);
-                "Music plan access could not be checked. Try again.".into()
+                PLAN_UNAVAILABLE.into()
             }),
         }
     }
+}
+
+/// Whether a start may play this station. `None` is an unknown plan: ordinary
+/// stations stay open, but a person needs a confirmed plan for My Station.
+pub fn check_station(station: &str, plan: Option<Access>, by_person: bool) -> Result<(), Error> {
+    if station != "my" {
+        return Ok(());
+    }
+    match plan {
+        Some(plan) if plan.shared() => Ok(()),
+        Some(_) => Err("My Station requires Vozen Premium on this server.".into()),
+        None if by_person => Err(PLAN_UNAVAILABLE.into()),
+        // An automatic start continues what the server saved.
+        None => Ok(()),
+    }
+}
+
+/// The station for /play without a choice. Only Premium servers can change the
+/// default, so with an unknown plan a changed default still counts.
+pub fn station_without_choice<'a>(
+    plan: Option<Access>,
+    default: &'a str,
+    last: Option<&'a str>,
+) -> &'a str {
+    let use_default = match plan {
+        Some(plan) => plan.shared(),
+        None => !matches!(default, "lofi" | "my"),
+    };
+    if use_default {
+        default
+    } else {
+        last.unwrap_or("lofi")
+    }
+}
+
+/// Whether a station change counts towards the daily limit of free servers.
+pub fn counts_station_change(plan: Option<Access>) -> bool {
+    plan.is_some_and(|plan| !plan.personal())
 }
 
 /// The member's Top.gg vote. Errors carry no URL, which would hold their Discord id.
@@ -314,6 +353,47 @@ async fn automatic_starts_report_an_unknown_plan_when_the_resolver_is_down() {
         unconfigured.automatic_access(17, 23).await,
         Some(Access::Unrestricted)
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_person_can_start_an_ordinary_station_when_the_plan_is_unknown() {
+    let bot = crate::test_bot(Some(Entitlements::unreachable()));
+    let plan = bot.music_access(17, 23).await.ok();
+    assert_eq!(plan, None);
+    assert!(check_station("rain", plan, true).is_ok());
+    assert!(!counts_station_change(plan));
+    assert!(counts_station_change(Some(Access::Free)));
+    for (default, last, expected) in [
+        ("night", Some("rain"), "night"),
+        ("lofi", Some("rain"), "rain"),
+        ("my", Some("rain"), "rain"),
+        ("my", None, "lofi"),
+    ] {
+        assert_eq!(station_without_choice(plan, default, last), expected);
+    }
+    // A confirmed plan decides alone.
+    let (free, premium) = (Some(Access::Free), Some(Access::Premium));
+    assert_eq!(station_without_choice(free, "night", Some("rain")), "rain");
+    assert_eq!(station_without_choice(premium, "my", Some("rain")), "my");
+}
+
+#[cfg(test)]
+#[test]
+fn my_station_still_needs_a_confirmed_plan() {
+    let refusal = |plan| check_station("my", plan, true).unwrap_err().to_string();
+    assert_eq!(refusal(None), PLAN_UNAVAILABLE);
+    for plan in [Access::Free, Access::Plus] {
+        assert_eq!(
+            refusal(Some(plan)),
+            "My Station requires Vozen Premium on this server."
+        );
+    }
+    for plan in [Access::Premium, Access::Unrestricted] {
+        assert!(check_station("my", Some(plan), true).is_ok());
+    }
+    // A restart during the outage continues the saved My Station.
+    assert!(check_station("my", None, false).is_ok());
 }
 
 #[derive(Default)]

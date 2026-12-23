@@ -81,6 +81,34 @@ async fn apply_playback_timer(
     Ok(Json(serde_json::json!({"sleep_until":deadline})))
 }
 
+/// What plays in a server right now, as the dashboard shows it.
+async fn playing_now(bot: &Bot, guild: GuildId) -> Option<serde_json::Value> {
+    let session = bot.sessions.lock().await.get(&guild).cloned()?;
+    let station = &bot.catalog.stations[session.station];
+    Some(serde_json::json!({
+        "station": station.id,
+        "track": station.tracks[session.current.load(Ordering::SeqCst)].title,
+        "active": session.active.load(Ordering::SeqCst),
+        "paused": session.paused.load(Ordering::SeqCst),
+        "volume": session.volume.load(Ordering::SeqCst),
+        "sleep_until": session.sleep_until.load(Ordering::SeqCst),
+    }))
+}
+
+/// Read often by an open dashboard, so it skips the channels and the plan that
+/// `expanded_settings` asks for.
+async fn current_session(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    RoutePath(value): RoutePath<String>,
+) -> WebResult<Json<serde_json::Value>> {
+    let login = state.login(&headers, false).await?;
+    let guild = GuildId::new(parse_id(&value)?);
+    state.manager(guild, &login).await?;
+    let session = playing_now(&state.bot, guild).await;
+    Ok(Json(serde_json::json!({"session":session})))
+}
+
 fn storage_error(_: Error) -> WebError {
     WebError(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -114,6 +142,32 @@ fn chosen_channels_visible(
     ]
     .into_iter()
     .all(|(chosen, before)| chosen.is_none_or(|id| visible.contains(&id) || Some(id) == before))
+}
+
+/// Changing shared controls needs Premium. Taking a restriction off never does,
+/// not even while the plan is unknown.
+fn check_shared_controls(
+    settings: &ServerSettings,
+    stored: &ServerSettings,
+    access: Option<crate::access::Access>,
+) -> WebResult<()> {
+    if access.is_some_and(|a| a.shared())
+        || !settings.changes_shared_music_controls(stored)
+        || settings.only_removes_restrictions(stored)
+    {
+        return Ok(());
+    }
+    Err(if access.is_none() {
+        WebError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Music plan access could not be checked. Try again.",
+        )
+    } else {
+        WebError(
+            StatusCode::FORBIDDEN,
+            "These server controls require Vozen Premium.",
+        )
+    })
 }
 
 async fn expanded_settings(
@@ -150,7 +204,7 @@ async fn expanded_settings(
         .into_iter()
         .map(|c| serde_json::json!({"id":c.id.to_string(),"name":c.name,"voice":c.kind==ChannelType::Voice}))
         .collect::<Vec<_>>();
-    let session=state.bot.sessions.lock().await.get(&guild).map(|s|serde_json::json!({"station":state.bot.catalog.stations[s.station].id,"track":state.bot.catalog.stations[s.station].tracks[s.current.load(Ordering::SeqCst)].title,"active":s.active.load(Ordering::SeqCst),"paused":s.paused.load(Ordering::SeqCst),"volume":s.volume.load(Ordering::SeqCst),"sleep_until":s.sleep_until.load(Ordering::SeqCst)}));
+    let session = playing_now(&state.bot, guild).await;
     Ok(Json(
         serde_json::json!({"settings":settings,"roles":roles,"channels":channels,"session":session,
             "music_access":music_access}),
@@ -190,12 +244,9 @@ async fn save_expanded(
     // locked Premium field cannot block every other save.
     let (settings, auto_join_off) =
         settings.without_missing_resources(&roles, &voice, &text, &stations);
-    settings.validate(guild.get()).map_err(|_| {
-        WebError(
-            StatusCode::BAD_REQUEST,
-            "Invalid settings or missing Auto-join channel.",
-        )
-    })?;
+    settings
+        .validate(guild.get())
+        .map_err(|message| WebError(StatusCode::BAD_REQUEST, message))?;
     if !state
         .bot
         .catalog
@@ -236,19 +287,7 @@ async fn save_expanded(
         ));
     }
     let (stored_live, _) = stored.without_missing_resources(&roles, &voice, &text, &stations);
-    if !shared && settings.changes_shared_music_controls(&stored_live) {
-        return Err(if access.is_none() {
-            WebError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Music plan access could not be checked. Try again.",
-            )
-        } else {
-            WebError(
-                StatusCode::FORBIDDEN,
-                "These server controls require Vozen Premium.",
-            )
-        });
-    }
+    check_shared_controls(&settings, &stored_live, access)?;
     if settings.radio_mode == RadioMode::AutoJoin
         && stored.radio_mode != RadioMode::AutoJoin
         && !shared
@@ -312,6 +351,7 @@ async fn save_expanded(
         ));
     }
     let saved = store.save(guild.get(), settings).map_err(storage_error)?;
+    crate::usage::record_setup(&store, guild);
     let mut warning = None;
     if let Some(s) = &active {
         *s.policy.lock().map_err(|_| unavailable())? = saved.skip.clone();
@@ -343,8 +383,9 @@ async fn save_expanded(
     if let Some(s) = active {
         player::refresh(&state.http, &state.bot.catalog, &s, false).await;
     }
+    let session = playing_now(&state.bot, guild).await;
     Ok(Json(
-        serde_json::json!({"settings":saved,"warning":warning}),
+        serde_json::json!({"settings":saved,"warning":warning,"session":session}),
     ))
 }
 
@@ -509,6 +550,25 @@ async fn save_personal(
     Ok(Json(serde_json::json!({"saved":true})))
 }
 
+/// Deletes what Music stores about the signed-in person in every server. It
+/// asks for no membership, so it also covers servers the person has left.
+async fn erase_everywhere(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+) -> WebResult<StatusCode> {
+    let login = state.login(&headers, true).await?;
+    let user = parse_id(&login.user.id)?;
+    state
+        .bot
+        .settings
+        .lock()
+        .await
+        .db
+        .delete_member_data(user)
+        .map_err(storage_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn community(
     State(state): State<Arc<Dashboard>>,
     headers: HeaderMap,
@@ -527,7 +587,83 @@ async fn community(
     } else {
         vec![]
     };
-    Ok(Json(serde_json::json!({"rows":rows})))
+    // Every command needs this lock, so Discord is asked without it.
+    drop(store);
+    let users = rows.iter().filter_map(|(user, _)| parse_id(user).ok());
+    let names = member_names(&state, guild, users.collect()).await;
+    Ok(Json(serde_json::json!({"rows":rows,"names":names})))
+}
+
+const NAME_LOOKUPS: usize = 4;
+/// For all the lookups of one leaderboard together.
+const NAME_WAIT: Duration = Duration::from_secs(4);
+const NAME_KEPT: Duration = Duration::from_secs(600);
+const NAME_RETRY: Duration = Duration::from_secs(60);
+const MAX_NAMES: usize = 2000;
+
+/// The name each member shows in this server, or `None` if Discord did not tell.
+/// Music connects without the members intent, so the gateway cache lacks them.
+/// They are kept in memory only, and used again for at most ten minutes.
+async fn member_names(
+    state: &Dashboard,
+    guild: GuildId,
+    users: Vec<u64>,
+) -> HashMap<u64, Option<String>> {
+    let now = Instant::now();
+    let mut names = HashMap::new();
+    {
+        let kept = state.names.lock().await;
+        for user in &users {
+            if let Some((name, _)) = kept.get(&(guild, *user)).filter(|(_, until)| *until > now) {
+                names.insert(*user, name.clone());
+            }
+        }
+    }
+    let missing: Vec<_> = users
+        .into_iter()
+        .filter(|user| !names.contains_key(user))
+        .collect();
+    if missing.is_empty() {
+        return names;
+    }
+    let mut found = HashMap::new();
+    let mut waiting = missing.iter().copied();
+    // Names that arrived before the time is up are kept.
+    let _ = tokio::time::timeout(NAME_WAIT, async {
+        let mut lookups = tokio::task::JoinSet::new();
+        loop {
+            while lookups.len() < NAME_LOOKUPS
+                && let Some(user) = waiting.next()
+            {
+                let http = state.http.clone();
+                lookups.spawn(async move { (user, guild.member(&http, UserId::new(user)).await) });
+            }
+            match lookups.join_next().await {
+                Some(Ok((user, Ok(member)))) => {
+                    found.insert(user, member.display_name().to_owned());
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    let mut kept = state.names.lock().await;
+    kept.retain(|_, (_, until)| *until > now);
+    if kept.len() + missing.len() > MAX_NAMES {
+        kept.clear();
+    }
+    for user in missing {
+        let name = found.remove(&user);
+        let time = if name.is_some() {
+            NAME_KEPT
+        } else {
+            NAME_RETRY
+        };
+        kept.insert((guild, user), (name.clone(), now + time));
+        names.insert(user, name);
+    }
+    names
 }
 
 #[derive(Deserialize)]
@@ -647,6 +783,7 @@ fn animated_image(bytes: &[u8]) -> bool {
 
 fn profile_image(data: &str, max_side: u32) -> Result<String, Error> {
     use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::ImageDecoder;
     if data.len() > 2_800_000 {
         return Err("Image exceeds 2 MB.".into());
     }
@@ -669,15 +806,26 @@ fn profile_image(data: &str, max_side: u32) -> Result<String, Error> {
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader.decode()?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    // `ImageReader::decode` counts the pixels against `max_alloc`; a decoder
+    // taken out of it does not.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    // The upload is encoded again without its metadata, so a rotation that is
+    // only noted there has to be applied to the pixels.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let decoded = image::DynamicImage::from_decoder(decoder)?;
     // Discord shows avatars and banners well below 4096 px: fit large uploads
     // instead of rejecting photos whose lossless PNG would exceed 2 MB.
-    let decoded = if decoded.width() > max_side || decoded.height() > max_side {
+    let mut decoded = if decoded.width() > max_side || decoded.height() > max_side {
         decoded.resize(max_side, max_side, image::imageops::FilterType::Lanczos3)
     } else {
         decoded
     };
+    decoded.apply_orientation(orientation);
     let mut png = std::io::Cursor::new(Vec::new());
     decoded.write_to(&mut png, image::ImageFormat::Png)?;
     if png.get_ref().len() <= 2 * 1024 * 1024 {
@@ -722,6 +870,40 @@ async fn bot_profile(
         serde_json::json!({"nick":member["nick"],"bio":member["bio"],"avatar":member["avatar"],"banner":member["banner"],"bot_id":bot_id.to_string(),"default_name":state.cache.current_user().name,"default_avatar_url":state.cache.current_user().avatar_url().unwrap_or_else(||"/music/avatar.png".into()),"policy":serde_json::from_str::<serde_json::Value>(PROFILE_POLICY).map_err(|_|unavailable())?}),
     ))
 }
+/// Says why Discord refused a profile change, as far as its status tells.
+fn profile_refusal(status: StatusCode, nick_sent: bool) -> WebError {
+    match status {
+        StatusCode::FORBIDDEN if nick_sent => WebError(
+            StatusCode::FORBIDDEN,
+            "Music needs the Change Nickname permission to change its name in this server.",
+        ),
+        StatusCode::TOO_MANY_REQUESTS => WebError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Discord is limiting profile changes. Try again in a few minutes.",
+        ),
+        _ => WebError(
+            StatusCode::BAD_GATEWAY,
+            "Discord did not apply the profile. Check permissions and try again later.",
+        ),
+    }
+}
+/// The fields that restore the original profile. Removing a name needs a permission
+/// that the images do not, so it is asked for only when there is a name.
+async fn profile_reset(
+    http: &Http,
+    guild: GuildId,
+    bot_id: UserId,
+) -> serde_json::Map<String, serde_json::Value> {
+    let unnamed = http
+        .get_member(guild, bot_id)
+        .await
+        .is_ok_and(|member| member.nick.is_none());
+    ["nick", "avatar", "banner"]
+        .into_iter()
+        .filter(|field| !unnamed || *field != "nick")
+        .map(|field| (field.to_owned(), serde_json::Value::Null))
+        .collect()
+}
 async fn save_bot_profile(
     State(state): State<Arc<Dashboard>>,
     headers: HeaderMap,
@@ -740,9 +922,8 @@ async fn save_bot_profile(
     validate_profile_text(&edit)?;
     let mut body = serde_json::Map::new();
     if edit.reset == Some(true) {
-        for field in ["nick", "avatar", "banner"] {
-            body.insert(field.into(), serde_json::Value::Null);
-        }
+        let bot_id = state.cache.current_user().id;
+        body = profile_reset(&state.http, g, bot_id).await;
     } else {
         if let Some(v) = edit.nick {
             body.insert(
@@ -783,10 +964,7 @@ async fn save_bot_profile(
         .await
         .map_err(|_| unavailable())?;
     if !response.status().is_success() {
-        return Err(WebError(
-            StatusCode::BAD_GATEWAY,
-            "Discord did not apply the profile. Check permissions and try again later.",
-        ));
+        return Err(profile_refusal(response.status(), body.contains_key("nick")));
     }
     Ok(Json(serde_json::json!({"saved":true})))
 }
@@ -794,6 +972,23 @@ async fn save_bot_profile(
 #[cfg(test)]
 mod expansion_web_tests {
     use super::*;
+    #[test]
+    fn a_refused_profile_names_the_reason_the_status_gives() {
+        let denied = profile_refusal(StatusCode::FORBIDDEN, true);
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        assert!(denied.1.contains("Change Nickname"));
+        // New images do not need that permission.
+        let image = profile_refusal(StatusCode::FORBIDDEN, false);
+        assert_eq!(image.0, StatusCode::BAD_GATEWAY);
+        assert!(!image.1.contains("Change Nickname"));
+        let limited = profile_refusal(StatusCode::TOO_MANY_REQUESTS, false);
+        assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.1.contains("Try again in a few minutes"));
+        assert_eq!(
+            profile_refusal(StatusCode::INTERNAL_SERVER_ERROR, true).0,
+            StatusCode::BAD_GATEWAY
+        );
+    }
     #[tokio::test]
     async fn dashboard_timer_rejects_stopped_and_replaced_sessions() {
         let state = tests::fixture();
@@ -822,6 +1017,7 @@ mod expansion_web_tests {
             voice: Weak::new(),
             quality: Arc::default(),
             quality_retry: Arc::default(),
+            recovery: Arc::default(),
         }));
         let session = Arc::new(session);
         let mut intent = vozen_music::expansion::PlaybackIntent {
@@ -944,7 +1140,13 @@ mod expansion_web_tests {
     async fn every_new_resource_requires_a_session_and_csrf() {
         use axum::{body::Body, http::Request};
         let app = router(super::tests::fixture());
-        for suffix in ["server-settings", "personal", "community", "profile"] {
+        for suffix in [
+            "server-settings",
+            "personal",
+            "community",
+            "session",
+            "profile",
+        ] {
             let path = format!("/music/api/guilds/1524199248248176751/{suffix}");
             let r = app
                 .clone()
@@ -952,7 +1154,7 @@ mod expansion_web_tests {
                 .await
                 .unwrap();
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{suffix}");
-            if suffix != "community" {
+            if !matches!(suffix, "community" | "session") {
                 let r = app
                     .clone()
                     .oneshot(
@@ -983,6 +1185,55 @@ mod expansion_web_tests {
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
     #[tokio::test]
+    async fn a_person_can_delete_their_data_in_servers_they_left() {
+        use axum::{body::Body, http::Request};
+        let state = super::tests::fixture();
+        // Neither server is in the cache, so Music and the person may have left them.
+        for guild in [41, 42] {
+            for user in [123, 456] {
+                let store = state.bot.settings.lock().await;
+                store.db.rate(guild, user, "a", 1).unwrap();
+                let shown = Privacy {
+                    enabled: true,
+                    visible: true,
+                };
+                store.db.set_privacy(guild, user, shown, false).unwrap();
+            }
+        }
+        let app = router(state.clone());
+        let erase = |cookie: &'static str, csrf: &'static str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri("/music/api/me/erase")
+                    .method("POST")
+                    .header("cookie", cookie)
+                    .header("origin", "https://api.vozen.org")
+                    .header("x-csrf-token", csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let session = "__Secure-vozen_music=test-session";
+        let response = erase("other=1", "test-csrf").await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = erase(session, "wrong").await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let store = state.bot.settings.lock().await;
+        assert!(store.db.privacy(41, 123).unwrap().0.enabled);
+        drop(store);
+
+        let response = erase(session, "test-csrf").await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let store = state.bot.settings.lock().await;
+        for guild in [41, 42] {
+            assert!(!store.db.privacy(guild, 123).unwrap().0.enabled);
+            assert!(store.db.privacy(guild, 456).unwrap().0.enabled);
+            let ratings = store.db.ratings(guild, &[123, 456].into()).unwrap();
+            assert!(ratings.get(&123).is_none_or(|tracks| tracks.is_empty()));
+            assert_eq!(ratings[&456].len(), 1);
+        }
+    }
+    #[tokio::test]
     async fn write_routes_check_the_session_before_parsing_json() {
         use axum::{body::Body, http::Request};
         for route in ["settings", "playback", "server-settings", "personal"] {
@@ -999,6 +1250,292 @@ mod expansion_web_tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{route}");
         }
+    }
+    #[test]
+    fn shared_controls_need_premium_unless_a_restriction_is_removed() {
+        use crate::access::Access;
+        let stored = ServerSettings {
+            voice_channel: Some(4),
+            ..ServerSettings::default()
+        };
+        let removed = ServerSettings {
+            voice_channel: None,
+            ..stored.clone()
+        };
+        let moved = ServerSettings {
+            voice_channel: Some(6),
+            ..stored.clone()
+        };
+        let refusal = |settings: &ServerSettings, access| {
+            check_shared_controls(settings, &stored, access)
+                .err()
+                .map(|error| error.0)
+        };
+        for access in [
+            None,
+            Some(Access::Free),
+            Some(Access::Plus),
+            Some(Access::Premium),
+        ] {
+            assert_eq!(refusal(&stored, access), None);
+            assert_eq!(refusal(&removed, access), None);
+        }
+        assert_eq!(refusal(&moved, None), Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(
+            refusal(&moved, Some(Access::Free)),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            refusal(&moved, Some(Access::Plus)),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(refusal(&moved, Some(Access::Premium)), None);
+    }
+    /// A server that the signed-in person owns, with local answers for Discord's.
+    async fn owned_server() -> (Arc<Dashboard>, tokio::task::JoinHandle<()>) {
+        use axum::{body::Body, http::Request};
+        let mut guild = Guild::default();
+        guild.id = GuildId::new(1);
+        guild.owner_id = UserId::new(123);
+        let mut event: GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(guild.clone()).unwrap()).unwrap();
+        let server = serde_json::to_value(PartialGuild::from(guild)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let replies = Router::new().fallback(move |request: Request<Body>| {
+            let path = request.uri().path();
+            let known = path.ends_with("/members/123") || path.ends_with("/members/456");
+            let status = if path.contains("/members/") && !known {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::OK
+            };
+            let reply = if path.ends_with("/members/456") {
+                serde_json::json!({
+                    "user":{"id":"456","username":"owl","discriminator":"0","avatar":null,"bot":false},
+                    "nick":"Night owl",
+                    "roles":[],"joined_at":null,"deaf":false,"mute":false,"flags":0
+                })
+            } else if path.ends_with("/members/123") {
+                serde_json::json!({
+                    "user":{"id":"123","username":"Owner","discriminator":"0","avatar":null,"bot":false},
+                    "roles":[],"joined_at":null,"deaf":false,"mute":false,"flags":0
+                })
+            } else if path.ends_with("/channels") {
+                serde_json::json!([
+                    {"id":"4","guild_id":"1","type":2,"name":"Lounge"},
+                    {"id":"5","guild_id":"1","type":0,"name":"music"}
+                ])
+            } else {
+                server.clone()
+            };
+            async move { (status, Json(reply)) }
+        });
+        let discord = tokio::spawn(async move { axum::serve(listener, replies).await.unwrap() });
+
+        let mut state = super::tests::fixture();
+        state.cache.update(&mut event);
+        let dashboard = Arc::get_mut(&mut state).unwrap();
+        dashboard.http = Arc::new(
+            serenity::http::HttpBuilder::new("synthetic-token")
+                .proxy(format!("http://{address}"))
+                .ratelimiter_disabled(true)
+                .build(),
+        );
+        let catalog = serde_json::from_value(serde_json::json!({"stations":[{
+            "id":"lofi","name":"Lofi","tracks":[{
+                "id":"first","title":"First light","artist":"a","file":"first.ogg",
+                "source_url":"","license":"","license_evidence":"",
+                "instrumental":true,"instrumental_evidence":"","approved":true}]}]}))
+        .unwrap();
+        Arc::get_mut(&mut dashboard.bot).unwrap().catalog = Arc::new(catalog);
+        (state, discord)
+    }
+    #[tokio::test]
+    async fn the_dashboard_reads_what_plays_now_after_a_save_and_on_its_own() {
+        use axum::{body::Body, http::Request};
+        let (state, discord) = owned_server().await;
+        let app = router(state.clone());
+        let send = async |method: &str, suffix: &str, body: String| {
+            let request = Request::builder()
+                .uri(format!("/music/api/guilds/1/{suffix}"))
+                .method(method)
+                .header("content-type", "application/json")
+                .header("cookie", "__Secure-vozen_music=test-session")
+                .header("origin", "https://api.vozen.org")
+                .header("x-csrf-token", "test-csrf")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{method} {suffix}");
+            let body = axum::body::to_bytes(response.into_body(), 100_000)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["session"].take()
+        };
+        let settings = ServerSettings {
+            volume: 30,
+            ..ServerSettings::default()
+        };
+        let settings = serde_json::to_string(&settings).unwrap();
+        assert!(send("GET", "session", String::new()).await.is_null());
+
+        let session = Arc::new(Session::new(0, 0, 1, SkipSettings::default(), None));
+        session.sleep_until.store(1_900_000_000, Ordering::SeqCst);
+        state
+            .bot
+            .sessions
+            .lock()
+            .await
+            .insert(GuildId::new(1), session.clone());
+        let playing = |volume: u8, paused: bool| {
+            serde_json::json!({"station":"lofi","track":"First light","active":true,
+                "paused":paused,"volume":volume,"sleep_until":1_900_000_000})
+        };
+        assert_eq!(
+            send("GET", "session", String::new()).await,
+            playing(100, false)
+        );
+        assert_eq!(
+            send("PUT", "server-settings", settings).await,
+            playing(30, false)
+        );
+        session.paused.store(true, Ordering::SeqCst);
+        assert_eq!(
+            send("GET", "session", String::new()).await,
+            playing(30, true)
+        );
+        assert_eq!(
+            send("GET", "server-settings", String::new()).await,
+            playing(30, true)
+        );
+        discord.abort();
+    }
+    #[tokio::test]
+    async fn the_leaderboard_names_members_and_still_answers_without_a_name() {
+        use axum::{body::Body, http::Request};
+        let (state, discord) = owned_server().await;
+        {
+            let mut store = state.bot.settings.lock().await;
+            let settings = ServerSettings {
+                statistics: true,
+                ..ServerSettings::default()
+            };
+            store.save(1, settings).unwrap();
+            let shown = Privacy {
+                enabled: true,
+                visible: true,
+            };
+            for user in [123, 456, 789] {
+                store.db.set_privacy(1, user, shown.clone(), false).unwrap();
+            }
+        }
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/music/api/guilds/1/community")
+                    .header("cookie", "__Secure-vozen_music=test-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "rows":[["123",0],["456",0],["789",0]],
+                "names":{"123":"Owner","456":"Night owl","789":null}
+            })
+        );
+        // Discord is asked again only once the time of a kept name is up.
+        let now = Instant::now();
+        for (until, expected) in [(now + NAME_KEPT, "Kept"), (now, "Night owl")] {
+            let kept = (Some("Kept".to_owned()), until);
+            state
+                .names
+                .lock()
+                .await
+                .insert((GuildId::new(1), 456), kept);
+            let names = member_names(&state, GuildId::new(1), vec![456]).await;
+            assert_eq!(names[&456].as_deref(), Some(expected));
+        }
+        discord.abort();
+    }
+    #[tokio::test]
+    async fn restoring_the_profile_removes_a_name_only_when_there_is_one() {
+        let (state, discord) = owned_server().await;
+        let images = serde_json::json!({"avatar":null,"banner":null});
+        let everything = serde_json::json!({"nick":null,"avatar":null,"banner":null});
+        // The last one gets no answer from Discord, so the name may be there.
+        for (bot_id, expected) in [(123, &images), (456, &everything), (789, &everything)] {
+            let body = profile_reset(&state.http, GuildId::new(1), UserId::new(bot_id)).await;
+            assert_eq!(serde_json::Value::Object(body), *expected, "{bot_id}");
+        }
+        discord.abort();
+    }
+    #[tokio::test]
+    async fn a_server_without_premium_can_save_the_removal_of_its_restrictions() {
+        use axum::{body::Body, http::Request};
+        use vozen_music::expansion::ChannelRule;
+        let (mut state, discord) = owned_server().await;
+        let dashboard = Arc::get_mut(&mut state).unwrap();
+        Arc::get_mut(&mut dashboard.bot).unwrap().entitlements =
+            Some(crate::access::Entitlements::unreachable());
+        let saved = state
+            .bot
+            .settings
+            .lock()
+            .await
+            .save(
+                1,
+                ServerSettings {
+                    voice_channel: Some(4),
+                    text_rules: ChannelRule {
+                        allow: true,
+                        channels: [5].into(),
+                    },
+                    djs_only: true,
+                    ..ServerSettings::default()
+                },
+            )
+            .unwrap();
+        let app = router(state.clone());
+        let put = |settings: &ServerSettings| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri("/music/api/guilds/1/server-settings")
+                    .method("PUT")
+                    .header("content-type", "application/json")
+                    .header("cookie", "__Secure-vozen_music=test-session")
+                    .header("origin", "https://api.vozen.org")
+                    .header("x-csrf-token", "test-csrf")
+                    .body(Body::from(serde_json::to_vec(settings).unwrap()))
+                    .unwrap(),
+            )
+        };
+        let louder = ServerSettings {
+            volume: 50,
+            ..saved.clone()
+        };
+        let response = put(&louder).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let removed = ServerSettings {
+            voice_channel: None,
+            text_rules: ChannelRule::default(),
+            djs_only: false,
+            ..saved
+        };
+        let response = put(&removed).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = state.bot.settings.lock().await.db.settings(1).unwrap();
+        assert_eq!(stored.voice_channel, None);
+        assert_eq!(stored.text_rules, ChannelRule::default());
+        assert!(!stored.djs_only);
+        discord.abort();
     }
     #[test]
     fn large_photos_within_the_upload_limit_are_fitted_not_rejected() {
@@ -1061,6 +1598,65 @@ mod expansion_web_tests {
         commented.extend_from_slice(&bytes[2..]);
         let input = format!("data:image/jpeg;base64,{}", STANDARD.encode(commented));
         assert!(profile_image(&input, 1024).is_ok());
+    }
+    #[test]
+    fn profile_image_applies_exif_orientation() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        // A phone held upright: stored on its side, "rotate 90 degrees clockwise".
+        let stored = image::RgbImage::from_fn(40, 20, |x, y| {
+            image::Rgb(if x < 16 && y < 8 {
+                [255, 0, 0]
+            } else {
+                [0, 0, 255]
+            })
+        });
+        let mut output = std::io::Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 95)
+            .encode_image(&stored)
+            .unwrap();
+        let bytes = output.into_inner();
+        let mut photo = bytes[..2].to_vec();
+        photo.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08");
+        photo.extend_from_slice(b"\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+        photo.extend_from_slice(&bytes[2..]);
+        let input = format!("data:image/jpeg;base64,{}", STANDARD.encode(photo));
+        for (max_side, size) in [(1024, (20, 40)), (20, (10, 20))] {
+            let output = profile_image(&input, max_side).unwrap();
+            let bytes = STANDARD.decode(output.split_once(',').unwrap().1).unwrap();
+            let shown = image::load_from_memory(&bytes).unwrap().to_rgb8();
+            assert_eq!(shown.dimensions(), size);
+            // The red corner moves from the top left to the top right.
+            let (width, height) = size;
+            let red = |x, y| {
+                let [r, _, b] = shown.get_pixel(x, y).0;
+                r > 150 && b < 100
+            };
+            assert!(red(width - 2, 1));
+            assert!(!red(1, 1) && !red(1, height - 2) && !red(width - 2, height - 2));
+        }
+    }
+    #[test]
+    fn image_processing_limits_the_decoded_size() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        // One flat color packs well: these are far below the 2 MB of an upload.
+        let png = |image: image::DynamicImage| {
+            let mut output = Vec::new();
+            image
+                .write_with_encoder(PngEncoder::new_with_quality(
+                    &mut output,
+                    CompressionType::Fast,
+                    FilterType::NoFilter,
+                ))
+                .unwrap();
+            assert!(output.len() < 2 * 1024 * 1024);
+            format!("data:image/png;base64,{}", STANDARD.encode(output))
+        };
+        let wide = image::DynamicImage::new_luma8(4097, 1);
+        assert!(profile_image(&png(wide), 1024).is_err());
+        // Allowed in pixels, but 72 MB once it is decoded.
+        let heavy = image::DynamicImage::new_rgba16(3000, 3000);
+        assert!(profile_image(&png(heavy), 1024).is_err());
     }
     #[test]
     fn image_processing_rejects_urls_corrupt_and_oversized_data() {
